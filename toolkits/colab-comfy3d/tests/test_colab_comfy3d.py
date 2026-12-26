@@ -925,6 +925,71 @@ class TestBootstrapAndStaticWorkflowsAndCLIs(unittest.TestCase):
             ext_wf = json.loads(ext_out.read_text(encoding="utf-8"))
             self.assertEqual(ext_wf["42"]["inputs"]["smooth_iters"], 0)
 
+    def test_decimate_mode_midpoint_and_diagnose_playbook_and_static_defaults(self) -> None:
+        # midpoint must emit placement_mode="midpoint" with NO placement_mode.* sub-keys
+        spec_mid = wc.spec_from_dict({"geom": "trellis2", "tex": "none", "image": "x.png", "faces": 20000, "decimate_mode": "midpoint"})
+        comp_mid = wc.compose_workflow(spec_mid)
+        dec_inputs = comp_mid.workflow[comp_mid.node_roles["decimate"]]["inputs"]
+        self.assertEqual(dec_inputs["placement_mode"], "midpoint")
+        self.assertFalse(any(k.startswith("placement_mode.") for k in dec_inputs))
+
+        # qem retains feature-edge quadric sub-keys
+        spec_qem = wc.spec_from_dict({"geom": "trellis2", "tex": "none", "image": "x.png", "faces": 20000, "decimate_mode": "qem"})
+        comp_qem = wc.compose_workflow(spec_qem)
+        qem_inputs = comp_qem.workflow[comp_qem.node_roles["decimate"]]["inputs"]
+        self.assertEqual(qem_inputs["placement_mode"], "qem")
+        self.assertIn("placement_mode.feature_edge_quadric_weight", qem_inputs)
+
+        with self.assertRaises(ValueError):
+            wc.spec_from_dict({"geom": "trellis2", "tex": "none", "image": "x.png", "decimate_mode": "invalid"})
+
+        # Static workflow JSONs stay aligned with calibrated defaults
+        hero = json.loads((WORKFLOWS_DIR / "hero_pipeline.json").read_text(encoding="utf-8"))
+        self.assertEqual(hero["43"]["inputs"]["target_face_count"], 45000)
+        self.assertEqual(hero["51"]["inputs"]["selection.keep_percent"], 40.0)
+        self.assertEqual(hero["64"]["inputs"]["blend_exponent"], 2.5)
+        self.assertEqual(hero["67"]["inputs"]["blend_exponent"], 2.5)
+
+        t2u = json.loads((WORKFLOWS_DIR / "trellis2_ultratex.json").read_text(encoding="utf-8"))
+        self.assertEqual(t2u["43"]["inputs"]["target_face_count"], 30000)
+        self.assertEqual(t2u["51"]["inputs"]["selection.keep_percent"], 40.0)
+        self.assertEqual(t2u["64"]["inputs"]["blend_exponent"], 2.5)
+        self.assertEqual(t2u["67"]["inputs"]["blend_exponent"], 2.5)
+
+        upbr = json.loads((WORKFLOWS_DIR / "ultratex_pbr.json").read_text(encoding="utf-8"))
+        self.assertEqual(upbr["2"]["inputs"]["selection.keep_percent"], 40.0)
+        self.assertEqual(upbr["20"]["inputs"]["blend_exponent"], 2.5)
+        self.assertEqual(upbr["23"]["inputs"]["blend_exponent"], 2.5)
+
+        mv = json.loads((WORKFLOWS_DIR / "pixal3d_multiview.json").read_text(encoding="utf-8"))
+        mv_cond = [n for n in mv.values() if n.get("class_type") == "Pixal3DMultiViewConditioning"][0]
+        self.assertEqual(mv_cond["inputs"]["fov"], 12.0)
+
+        # Playbook lookup & CLI diagnose + qa-brief anti-loop content
+        hits = wc.get_troubleshooting_playbook(query="帽檐")
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["id"], "mv_brow_visor_spur")
+
+        py = sys.executable
+        diag_out = json.loads(
+            subprocess.check_output(
+                [py, str(CLIENT_DIR / "comfy3d_client.py"), "diagnose", "--symptom", "back hole"],
+                text=True,
+                encoding="utf-8",
+            )
+        )
+        self.assertIn("Anti-loop rule", diag_out["anti_loop_policy"])
+        self.assertTrue(any(m["id"] == "thin_back_holes" for m in diag_out["matches"]))
+
+        qa_out = subprocess.check_output(
+            [py, str(CLIENT_DIR / "comfy3d_client.py"), "qa-brief", "--concept", "c.png", "--qa-sheet", "q.png", "--slot", "character"],
+            text=True,
+            encoding="utf-8",
+        )
+        self.assertIn("Anti-loop rule", qa_out)
+        self.assertIn("eyelashes/wispy hairs", qa_out)
+        self.assertIn("decimate_mode=midpoint", qa_out)
+
 
 if __name__ == "__main__":
     unittest.main()

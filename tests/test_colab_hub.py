@@ -1033,3 +1033,88 @@ def test_adopt_blank_external_gpu_when_enabled(patched_env):
         assert st["pools"]["comfy3d"]["runtime"]["endpoint"] == "gpu-l4-user-preopened"
     finally:
         mgr.shutdown()
+
+
+def test_transport_retries_transient_timeout_incomplete_read_and_503(monkeypatch):
+    import http.client
+    import urllib.error
+
+    from colab_hub import transport
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(transport.time, "sleep", lambda d: sleeps.append(d))
+
+    class _FakeResp:
+        def __init__(self, body: bytes, status: int = 200, fail_read: Exception | None = None):
+            self._body = body
+            self.status = status
+            self._fail_read = fail_read
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self) -> bytes:
+            if self._fail_read is not None:
+                raise self._fail_read
+            return self._body
+
+    # 1. ensure_dir retries TimeoutError then succeeds
+    calls = {"n": 0}
+
+    def _fake_mkdir(req, timeout=30):
+        calls["n"] += 1
+        if calls["n"] < 3:
+            raise TimeoutError("The read operation timed out")
+        return _FakeResp(b"{}")
+
+    monkeypatch.setattr(transport.urllib.request, "urlopen", _fake_mkdir)
+    transport.ensure_dir("https://example.colab", "tok", "content/job1")
+    assert calls["n"] == 4  # 2 fails + 1 ok on 'content', + 1 ok on 'content/job1'
+    assert sleeps == [1.0, 2.0]
+
+    # 2. get_bytes retries IncompleteRead then succeeds
+    sleeps.clear()
+    calls["n"] = 0
+
+    def _fake_get(req, timeout=120):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return _FakeResp(b"", fail_read=http.client.IncompleteRead(b"abc", 10))
+        return _FakeResp(b"ok-bytes")
+
+    monkeypatch.setattr(transport.urllib.request, "urlopen", _fake_get)
+    assert transport.get_bytes("https://example.colab", "tok", "a.glb") == b"ok-bytes"
+    assert calls["n"] == 2
+    assert sleeps == [1.0]
+
+    # 3. put_bytes retries HTTP 503 then succeeds (no parent dir)
+    sleeps.clear()
+    calls["n"] = 0
+
+    def _fake_put(req, timeout=180):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise urllib.error.HTTPError(req.full_url, 503, "Service Unavailable", hdrs=None, fp=None)
+        return _FakeResp(b'{"name":"x.json"}')
+
+    monkeypatch.setattr(transport.urllib.request, "urlopen", _fake_put)
+    assert transport.put_bytes("https://example.colab", "tok", b"{}", "x.json") == {"name": "x.json"}
+    assert calls["n"] == 2
+    assert sleeps == [1.0]
+
+    # 4. ProxyAuthExpiredError (401/403/404) is NEVER retried
+    sleeps.clear()
+    calls["n"] = 0
+
+    def _fake_401(req, timeout=30):
+        calls["n"] += 1
+        raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", hdrs=None, fp=None)
+
+    monkeypatch.setattr(transport.urllib.request, "urlopen", _fake_401)
+    with pytest.raises(transport.ProxyAuthExpiredError):
+        transport.ensure_dir("https://example.colab", "tok", "content")
+    assert calls["n"] == 1
+    assert sleeps == []

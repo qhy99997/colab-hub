@@ -26,6 +26,7 @@ VALID_PREVIEW_PRESETS = ("object_6view", "character_sheet")
 VALID_EXTRA_VIEWS = ("right", "back", "left", "top", "bottom")
 VALID_GRID_VIEWS = ("front", "right", "back", "left", "top", "bottom")
 VALID_POLES = ("top and bottom", "top", "bottom", "none")
+VALID_DECIMATE_MODES = ("qem", "midpoint")
 
 MODEL_PACK_FILES: dict[str, list[tuple[str, str]]] = {
     "core": [
@@ -265,7 +266,7 @@ PARAM_REGISTRY: list[dict[str, Any]] = [
         "default": 1024,
         "type": "int",
         "range_or_choices": [512, 1024, 1536, 2048],
-        "when_to_tune": "Raise to 1536-2048 if thin hair tips, blades, or straps get clipped by BiRefNet-v2 background removal.",
+        "when_to_tune": "Raise to 1536-2048 if thin hair tips, blades, chains, or straps get clipped by BiRefNet-v2 (only ~2x VRAM from ~2.1 to ~4.4 GB, huge edge rescue). Add --grow-mask -2 to strip grey halos.",
         "cost_hint": "Minimal (<1s at 1024, ~1-2s at 2048); skipped automatically when RGBA alpha bypass is active.",
     },
     {
@@ -301,7 +302,7 @@ PARAM_REGISTRY: list[dict[str, Any]] = [
         "default": 12.0,
         "type": "float",
         "range_or_choices": "5.0 - 60.0 deg",
-        "when_to_tune": "Calibrated default 12.0 for orthographic 4-view character turnarounds (beat 15-20 deg in double-blind ablation with zero extra time); raise to 25-40 only for perspective photos.",
+        "when_to_tune": "Calibrated default 12.0 for orthographic 4-view character turnarounds (beat 15-20 deg in double-blind ablation); raise to 25-40 only for perspective photos. FREQUENT PITFALL: inspect left/right side profiles and remove stray far-side eyelashes or wispy hairs protruding into white background before running—Pixal3D visual hulls extrude them into brow visors/bone spurs.",
         "cost_hint": "Zero runtime/VRAM cost.",
     },
     # Geometry diffusion sampling
@@ -374,7 +375,7 @@ PARAM_REGISTRY: list[dict[str, Any]] = [
         "default": "10,10,10",
         "type": "tuple[int,int,int]",
         "range_or_choices": "3 comma-separated ints (512,1024,1536), e.g. '12,12,12' or '15,15,15'",
-        "when_to_tune": "Raise to '15,15,12' if Direct3D-v3 reliefs or thin cavities look noisy or incomplete.",
+        "when_to_tune": "Raise to '15,15,12' (upstream official default is 15/stage) if Direct3D-v3 reliefs or thin cavities look noisy or under-converged. For --normal conditioning, pass a neutral grey matte clay render (NEVER a blue/purple tangent-space RGB normal map, which breaks DINOv3-ViT-H).",
         "cost_hint": "Linear scaling on Direct3D-v3 stages (+20-50% refine time).",
     },
     {
@@ -469,6 +470,15 @@ PARAM_REGISTRY: list[dict[str, Any]] = [
         "cost_hint": "0 skips decimation time (~2-5s) but outputs larger GLB and slower UV unwrap if texturing.",
     },
     {
+        "name": "decimate_mode",
+        "stage": "mesh",
+        "default": "qem",
+        "type": "str",
+        "range_or_choices": list(VALID_DECIMATE_MODES),
+        "when_to_tune": "Use 'qem' (default) with feature_edge_quadric_weight to preserve sharp hard-surface bevels; switch to 'midpoint' (ComfyUI/CuMesh preset) to preserve thin delicate structures like hair strands, spikes, or antennae.",
+        "cost_hint": "Zero noticeable runtime difference.",
+    },
+    {
         "name": "qem_feature_weight",
         "stage": "mesh",
         "default": 10.0,
@@ -529,7 +539,7 @@ PARAM_REGISTRY: list[dict[str, Any]] = [
         "default": 32,
         "type": "int",
         "range_or_choices": "8 - 128",
-        "when_to_tune": "Raise to 64 if baked AO shows grainy speckle in crevices; lower to 16 for fast previews.",
+        "when_to_tune": "Raise to 64 (upstream ComfyUI default) if baked AO shows grainy speckle in crevices; lower to 16 for fast previews.",
         "cost_hint": "Adds ~1-3s at 64 samples.",
     },
     {
@@ -574,7 +584,7 @@ PARAM_REGISTRY: list[dict[str, Any]] = [
         "default": "4,6",
         "type": "tuple[int,int]",
         "range_or_choices": "2 comma-separated ints (albedo,metrough), e.g. '4,6', '6,6', '10,8'",
-        "when_to_tune": "Keep '4,6' with distill=0.5 as the empirically verified Pareto winner (beat undistilled 10,8 on hard-surface shields 8.9 vs 5.2 and tied 8.0 on faces at half the runtime).",
+        "when_to_tune": "Keep '4,6' with distill=0.5 as the empirically verified Pareto winner. Switch to '4,8' (or --preset hq, upstream official split) if metallic/matte separation looks muddy or noisy.",
         "cost_hint": "Linear scaling on UltraTex denoising (~2-4s per step on L4).",
     },
     {
@@ -648,6 +658,159 @@ def get_param_registry(stage: str | None = None) -> list[dict[str, Any]]:
         return copy.deepcopy(PARAM_REGISTRY)
     key = stage.strip().lower()
     return [copy.deepcopy(entry) for entry in PARAM_REGISTRY if entry["stage"] == key]
+
+
+# ---------------------------------------------------------------------------
+# Symptom-Driven Troubleshooting & Pivot Playbook (Anti-Loop Guardrails)
+# ---------------------------------------------------------------------------
+
+ANTI_LOOP_POLICY = (
+    "Anti-loop rule: Do NOT burn retries rerolling the same seed/model. Allow at most 1 targeted parameter tweak "
+    "on the same model for a given defect; if it persists (or if the defect is structural), immediately fix the "
+    "input image, switch pipeline/model, or route geometry through local Blender cleanup."
+)
+
+TROUBLESHOOTING_PLAYBOOK: list[dict[str, Any]] = [
+    {
+        "id": "mv_brow_visor_spur",
+        "symptoms": ["brow visor", "bone spur", "eyelash spike", "hat brim", "帽檐", "骨刺", "睫毛", "碎发"],
+        "stage": "preprocess",
+        "likely_cause": "Pixal3D visual hull extrudes stray far-side eyelashes, wispy hairs, or background specks on side profiles into solid geometry.",
+        "first_fix": "Input fix (do NOT reroll seed): zoom into left/right side profiles and erase any protruding eyelashes/wispy hairs on the #FFFFFF background; ensure consistent object scale (1/1.1 frame width) across all 4 views.",
+        "param_tweak": "mv_fov=12.0 (orthographic turnarounds), pad_factor=1.10, bg_res=2048",
+        "pivot_model": "If 4 views still disagree across angles, regenerate the turnaround sheet for strict alignment or fall back to single-view trellis2.",
+        "max_same_model_retries": 0,
+    },
+    {
+        "id": "thin_back_holes",
+        "symptoms": ["back hole", "torn back", "thin shield hole", "穿洞", "破洞", "薄盾"],
+        "stage": "geometry",
+        "likely_cause": "TRELLIS.2 O-Voxel open-surface output can tear through very thin embossed plates/shields on the unseen back.",
+        "first_fix": "Switch stage rather than rerolling TRELLIS.2: enable Direct3D-v3 1.1 geometry refinement.",
+        "param_tweak": "refine=1024, refine_cfg=4.0, refine_steps=15,15,12 (pass neutral grey matte clay render to --normal, NEVER a blue/purple tangent-space RGB normal map).",
+        "pivot_model": "geom=trellis2 + refine=1024 (--tier hero); avoid refine=1536 unless exporting highpoly for Blender baking.",
+        "max_same_model_retries": 1,
+    },
+    {
+        "id": "clipped_thin_edges",
+        "symptoms": ["clipped hair", "cut blade tip", "broken strap", "lost chain", "细刃被切", "发丝丢失", "断链", "尖刺消失"],
+        "stage": "preprocess",
+        "likely_cause": "BiRefNet-v2 at 1024px erodes sub-pixel strands/tips, OR QEM decimation collapses thin tubular silhouettes.",
+        "first_fix": "Raise background removal resolution and switch decimation preset to midpoint.",
+        "param_tweak": "bg_res=2048, pad_factor=1.12, decimate_mode=midpoint (add grow_mask=2 only if still eroded; use -2 if dark halos appear).",
+        "pivot_model": "If paper-thin detached hair/chains vanish, export faces=0 --keep-highpoly and author hair/chains separately (e.g., blender-equip-fitter).",
+        "max_same_model_retries": 1,
+    },
+    {
+        "id": "bust_pitting_double_shell",
+        "symptoms": ["facial pitting", "hollow shell", "double wall", "faceted cranium", "麻点", "双层壳", "空心", "光头刻面", "折痕"],
+        "stage": "mesh",
+        "likely_cause": "Default remesh_fill=20.0 leaves open-bottom busts hollow/double-walled, and QEF dual contouring creates jagged creases on smooth skin.",
+        "first_fix": "Seal the open bottom during solid remesh, disable QEF for organic skin, and preserve high-poly for smoothing.",
+        "param_tweak": "remesh_fill=1.0, remesh_qef=false, remesh_smooth_iters=1, faces=0, keep_highpoly=true, crease_angle=65.",
+        "pivot_model": "Do NOT turn on Direct3D-v3 1536^3 (leaves 32^3 cranial faceting). Export highpoly white mesh -> blender-equip-fitter smooth-sculpt -> re-texture with --geom mesh --tex ultratex.",
+        "max_same_model_retries": 0,
+    },
+    {
+        "id": "organic_back_bumps",
+        "symptoms": ["back bump", "barnacle noise", "spiky back", "helmet slow", "背面长痘", "藤壶噪点", "头盔太慢"],
+        "stage": "refine",
+        "likely_cause": "Direct3D-v3 introduces spine/back noise on organic monsters and slows 3.5x (~22.4 GB VRAM) on thick closed helmets.",
+        "first_fix": "Disable Direct3D-v3 refinement immediately instead of tuning refine_cfg endlessly.",
+        "param_tweak": "refine=none (or if testing a hard-surface relief, lower refine_cfg to 2.5-3.0).",
+        "pivot_model": "Switch back to --tier standard (TRELLIS.2 + UltraTex); for asymmetric organic bosses with turnarounds, use --geom pixal3d_multiview --tex ultratex.",
+        "max_same_model_retries": 1,
+    },
+    {
+        "id": "skin_cloth_glare_dark_ao",
+        "symptoms": ["oily skin", "plastic cloth", "dark armpit", "black eye socket", "油光", "塑料感", "眼窝发黑", "腋窝黑"],
+        "stage": "texture",
+        "likely_cause": "UltraTex MR LoRA at 1.0 over-predicts specular/metallic sheen on skin/fabric, and default AO distance (0.5) over-darkens crevices.",
+        "first_fix": "Dial down MR LoRA strength and soften AO bake distance/strength.",
+        "param_tweak": "ultratex_mr_lora=0.75 (0.70-0.85), ao_strength=0.5, ao_max_dist=0.20, ao_samples=64.",
+        "pivot_model": "If skin tone drifts warm-dark at 4K, keep tex_size=2048 (UltraTex renders 1024px views internally).",
+        "max_same_model_retries": 1,
+    },
+    {
+        "id": "muddy_metal_roughness",
+        "symptoms": ["muddy metal", "flat roughness", "crushed dark armor", "washed color", "金属发灰", "粗糙度糊", "暗甲死黑"],
+        "stage": "texture",
+        "likely_cause": "Undistilled UltraTex 10/8 crushes dark shadows; low SLA keep_percent or high blend_exponent causes view drift or harsh seams.",
+        "first_fix": "Keep distill=0.5 on Albedo, disable distill on MetRough, and bump MetRough steps to upstream 8.",
+        "param_tweak": "ultratex_distill_strength=0.5, ultratex_distill_mr=false, ultratex_steps=4,8 (--preset hq), ultratex_sla_keep=40.0, ultratex_blend_exp=2.5.",
+        "pivot_model": "If reference image is small/blurry or heavily shadowed, regenerate a flat-lit high-res concept image first.",
+        "max_same_model_retries": 1,
+    },
+    {
+        "id": "uv_seams_and_bake_bleed",
+        "symptoms": ["dark seam", "mipmap seam", "finger bake bleed", "ao speckle", "黑缝", "串色", "噪点", "碎uv"],
+        "stage": "texture",
+        "likely_cause": "Tight UV padding causes mipmap bleed; large bake_cage_dist shoots rays across narrow gaps; 32 AO samples can speckle deep crevices.",
+        "first_fix": "Adjust UV weld/padding and baking ray parameters.",
+        "param_tweak": "uv_padding=6 (4-8), weld_distance via override (unwrap_mesh.weld_distance=0.001), bake_cage_dist=0.015, ao_samples=64.",
+        "pivot_model": "For hero meshes with awkward PEC island splits, try uv_segmenter=xatlas or unwrap cleanly in Blender before --geom mesh --tex ultratex.",
+        "max_same_model_retries": 1,
+    },
+    {
+        "id": "painted_spandex_armor",
+        "symptoms": ["painted spandex", "flat armor", "missing plate relief", "紧身彩绘", "盔甲扁平"],
+        "stage": "pipeline",
+        "likely_cause": "Using --tier skin projects textures onto a smooth body template with zero 3D relief (and ComfyUI SaveGLB strips glTF skinning).",
+        "first_fix": "Do NOT tune UltraTex LoRA strengths—wrong pipeline for heavy layered armor.",
+        "param_tweak": "Switch to --tier standard (remesh_qef=true, crease_angle=35).",
+        "pivot_model": "Generate a headless A-pose 3D armor suit with TRELLIS.2 + UltraTex, then auto-rig via blender-equip-fitter --slot armor_suit.",
+        "max_same_model_retries": 0,
+    },
+    {
+        "id": "wrong_back_or_asymmetry",
+        "symptoms": ["wrong back", "hallucinated back", "asymmetric swap", "left right flipped", "背面不对", "左右反了", "非对称"],
+        "stage": "pipeline",
+        "likely_cause": "Single-view TRELLIS.2 hallucinates unseen backs; reusing Pixal3D split views with --geom mesh without swapping left/right flips azimuth.",
+        "first_fix": "Verify left/right filename convention (Pixal3D=anatomical, UltraTex=viewer-orbit).",
+        "param_tweak": "mv_fov=12.0, pad_factor=1.10.",
+        "pivot_model": "Upgrade from single-view trellis2 to --geom pixal3d_multiview --tex ultratex using a 4-view turnaround (lower VRAM on L4: ~14 GB vs ~19 GB).",
+        "max_same_model_retries": 0,
+    },
+]
+
+
+def get_troubleshooting_playbook(query: str | None = None, stage: str | None = None) -> list[dict[str, Any]]:
+    items = TROUBLESHOOTING_PLAYBOOK
+    if stage:
+        s = stage.strip().lower()
+        items = [e for e in items if e["stage"] == s]
+    if query:
+        q = query.strip().lower()
+        matched = [
+            e for e in items
+            if q in e["id"].lower()
+            or q in e["likely_cause"].lower()
+            or q in e["first_fix"].lower()
+            or q in e["param_tweak"].lower()
+            or q in e["pivot_model"].lower()
+            or any(q in sym.lower() for sym in e["symptoms"])
+        ]
+        items = matched
+    return copy.deepcopy(items)
+
+
+def format_qa_troubleshooting_guide() -> str:
+    """Compact symptom->action block embedded into independent QA briefs to prevent retry loops."""
+    lines = [
+        ANTI_LOOP_POLICY,
+        "Common failure -> action quick lookup (prefer fixing input / pivoting model over blind seed rerolls):",
+        "- Pixal3D brow visor / bone spur / hat brim -> Erase protruding side-profile eyelashes/wispy hairs on #FFFFFF background first (0 retries on same image).",
+        "- Thin shield/plate back holes -> Switch to `geom=trellis2, refine=1024, refine_cfg=4.0, refine_steps=15,15,12` (optional neutral grey matte clay render, NEVER tangent-space normal map).",
+        "- Clipped thin hair/blades/chains -> Raise `bg_res=2048`, `pad_factor=1.12`, switch `decimate_mode=midpoint` (or export `faces=0` highpoly).",
+        "- Bust facial pitting / hollow shell / cranial faceting -> `remesh_fill=1.0, remesh_qef=false, faces=0, keep_highpoly=true` -> Blender `smooth-sculpt` -> `--geom mesh --tex ultratex`.",
+        "- Direct3D-v3 organic back bumps / helmet too slow -> Disable `refine=none` and return to `standard` (or `pixal3d_multiview`).",
+        "- Oily skin/cloth glare or dark AO -> `ultratex_mr_lora=0.75, ao_strength=0.5, ao_max_dist=0.20, ao_samples=64`.",
+        "- Muddy metal/roughness separation -> `ultratex_steps=4,8` (`--preset hq`), keep `distill=0.5, distill_mr=false, sla_keep=40, blend_exp=2.5`.",
+        "- Dark UV seams / finger bake bleed / AO speckle -> `uv_padding=6`, `bake_cage_dist=0.015`, `ao_samples=64` (or `uv_segmenter=xatlas`).",
+        "- Heavy armor looks like painted spandex -> Leave `--tier skin`, generate 3D A-pose suit with `--tier standard` + `blender-equip-fitter`.",
+        "- Wrong/hallucinated back or asymmetry -> Switch single-view `trellis2` to `pixal3d_multiview` (4-view turnaround, `mv_fov=12`); check left/right azimuth on `--geom mesh`.",
+    ]
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
@@ -778,6 +941,7 @@ class JobSpec:
     remesh_project_back: float = 0.0
     drop_small_components: float = 0.01
     faces: int = 30000
+    decimate_mode: str = "qem"
     qem_feature_weight: float = 10.0
     crease_angle: float = 45.0
     uv_segmenter: str = "pec"
@@ -963,6 +1127,7 @@ def spec_from_dict(raw: dict[str, Any]) -> JobSpec:
         remesh_project_back=float(pick("remesh_project_back", 0.0)),
         drop_small_components=float(pick("drop_small_components", 0.01)),
         faces=int(pick("faces", 30000)),
+        decimate_mode=str(pick("decimate_mode", "qem")).strip().lower(),
         qem_feature_weight=float(pick("qem_feature_weight", 10.0)),
         crease_angle=float(pick("crease_angle", 45.0)),
         uv_segmenter=str(pick("uv_segmenter", "pec")),
@@ -1013,6 +1178,8 @@ def validate_spec(spec: JobSpec) -> None:
         raise ValueError(f"remesh_res must be >= 0 (0 skips remesh), got {spec.remesh_res}")
     if spec.faces < 0:
         raise ValueError(f"faces must be >= 0 (0 skips decimate), got {spec.faces}")
+    if spec.decimate_mode not in VALID_DECIMATE_MODES:
+        raise ValueError(f"Invalid decimate_mode '{spec.decimate_mode}'. Valid: {VALID_DECIMATE_MODES}")
     if (
         spec.remesh_res == 0
         and spec.faces > 0
@@ -1611,19 +1778,19 @@ def compose_workflow(spec: JobSpec) -> ComposedWorkflow:
         )
 
     if spec.faces > 0:
-        dec_id = g.add(
-            "DecimateMesh",
-            {
-                "mesh": highpoly_mesh_ref,
-                "target_face_count": spec.faces,
-                "placement_mode": "qem",
+        dec_inputs: dict[str, Any] = {
+            "mesh": highpoly_mesh_ref,
+            "target_face_count": spec.faces,
+            "placement_mode": spec.decimate_mode,
+        }
+        if spec.decimate_mode == "qem":
+            dec_inputs.update({
                 "placement_mode.line_quadric_weight": 0.5,
                 "placement_mode.feature_edge_quadric_weight": spec.qem_feature_weight,
                 "placement_mode.feature_edge_min_dihedral_deg": 35.0,
                 "placement_mode.clamp_v_to_edge": True,
-            },
-            role="decimate",
-        )
+            })
+        dec_id = g.add("DecimateMesh", dec_inputs, role="decimate")
         working_mesh_ref: list[Any] = [dec_id, 0]
         topology_modified = True
     else:
@@ -2347,6 +2514,7 @@ def add_composer_arguments(parser: argparse.ArgumentParser, require_prefix: bool
     parser.add_argument("--remesh-project-back", type=float, help="RemeshMesh project_back factor (default 0.0)")
     parser.add_argument("--drop-small-components", type=float, help="RemeshMesh drop_small_components ratio (default 0.01)")
     parser.add_argument("--faces", type=int, help="Target face count (0 skips DecimateMesh completely; auto 0 for --geom mesh --refine none)")
+    parser.add_argument("--decimate-mode", choices=list(VALID_DECIMATE_MODES), help="DecimateMesh placement_mode: qem (sharp hard-surface) | midpoint (preserves thin hair/spikes)")
     parser.add_argument("--qem-feature-weight", type=float, help="DecimateMesh QEM feature_edge_quadric_weight (default 10.0)")
     parser.add_argument("--crease-angle", type=float, help="MeshSmoothNormals crease_angle degrees (default 45.0)")
     parser.add_argument("--uv-segmenter", help="UnwrapMesh segmenter (default pec)")
@@ -2428,6 +2596,7 @@ def namespace_to_spec_dict(args: argparse.Namespace) -> dict[str, Any]:
         "remesh_project_back",
         "drop_small_components",
         "faces",
+        "decimate_mode",
         "qem_feature_weight",
         "crease_angle",
         "uv_segmenter",

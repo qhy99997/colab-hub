@@ -139,7 +139,7 @@
     "class_type": "Pixal3DMultiViewConditioning",
     "inputs": {
       "clip_vision_model": ["14", 0],
-      "fov": 20.0,
+      "fov": 12.0,
       "front": ["10", 0],
       "left": ["11", 0],
       "back": ["12", 0],

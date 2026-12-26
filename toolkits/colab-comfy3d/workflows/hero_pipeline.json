@@ -313,7 +313,7 @@
     "class_type": "DecimateMesh",
     "inputs": {
       "mesh": ["42", 0],
-      "target_face_count": 25000,
+      "target_face_count": 45000,
       "placement_mode": "qem",
       "placement_mode.line_quadric_weight": 0.5,
       "placement_mode.feature_edge_quadric_weight": 10.0,
@@ -372,7 +372,7 @@
     "inputs": {
       "model": ["50", 0],
       "selection": "sla",
-      "selection.keep_percent": 20.0,
+      "selection.keep_percent": 40.0,
       "start_percent": 0.0,
       "end_percent": 1.0,
       "dense_blocks": "",
@@ -521,7 +521,7 @@
       "images": ["63", 0],
       "camera_info": ["57", 0],
       "resolution": 2048,
-      "blend_exponent": 4.0,
+      "blend_exponent": 2.5,
       "fill_unseen": true
     }
   },
@@ -554,7 +554,7 @@
       "images": ["66", 0],
       "camera_info": ["57", 0],
       "resolution": 2048,
-      "blend_exponent": 4.0,
+      "blend_exponent": 2.5,
       "fill_unseen": true
     }
   },

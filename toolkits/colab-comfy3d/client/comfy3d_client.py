@@ -4,6 +4,7 @@ Local CLI & agent helper for the Colab ComfyUI 3D toolkit (toolkits/colab-comfy3
 Subcommands:
   sync-runtime       Push colab scripts (including workflow_composer.py) and workflow JSONs to /content/colab-comfy3d/.
   params             Print the structured quality-tuning parameter registry JSON (self-discovery for agents).
+  diagnose           Query the symptom->fix/pivot troubleshooting playbook (anti-loop decision tree).
   split-2x2          Split a local 2x2 turnaround image into 4 lossless PNG quadrant files.
   upload             Upload a file (auto-chunked >25 MB) or `--split-2x2` 4-view sheet to a Colab runtime via proxy HTTP.
   download           Download a single file from a Colab runtime via proxy HTTP.
@@ -342,9 +343,9 @@ def cmd_qa_brief(
         "2. Surface texture sharpness, UV seams, and front/side/back/top consistency across all rendered views.\n"
         "3. Material separation (albedo, roughness, metallic contrast; note ComfyUI RenderMesh uses flat preview shading without HDRI).\n"
         "4. Clear verdict: `PASS`, `PASS WITH NOTES`, or `FAIL`.\n"
-        "5. If NOT a clean `PASS`, give **concrete parameter tuning recommendations** referencing the effective parameters above "
-        "(e.g., `remesh_res=768` with `remesh_smooth_iters=1`, `remesh_qef=false`, `remesh_fill=1.0`, `refine=1024`, `mv_fov=12`, "
-        "`ultratex_sla_keep=40`, `ultratex_blend_exp=2.5`, `bake_cage_dist=0.015`, `crease_angle=65`, or local Blender `smooth-sculpt` for organic heads)."
+        "5. If NOT a clean `PASS`, give **concrete ranked recommendations** referencing the effective parameters above "
+        "(prefer input fix / model pivot over blind seed rerolls; see anti-loop guide below).\n\n"
+        f"{wc.format_qa_troubleshooting_guide()}"
     )
 
 
@@ -454,6 +455,14 @@ def main() -> None:
         help="Optional stage filter",
     )
 
+    p_diag = sub.add_parser("diagnose", help="Query symptom-driven troubleshooting & model-pivot playbook")
+    p_diag.add_argument("--symptom", help="Keyword matching a defect/symptom (e.g. 'brow visor', '帽檐', 'back hole', 'oily skin')")
+    p_diag.add_argument(
+        "--stage",
+        choices=["pipeline", "preprocess", "geometry", "refine", "mesh", "texture"],
+        help="Optional stage filter",
+    )
+
     p_split = sub.add_parser("split-2x2", help="Split a local 2x2 turnaround sheet into 4 lossless PNG views")
     p_split.add_argument("--input", required=True, help="Local 2x2 grid image path")
     p_split.add_argument("--out-dir", required=True, help="Output directory for split PNGs")
@@ -518,6 +527,17 @@ def main() -> None:
         print(json.dumps(cmd_sync_runtime(args.colab_url, args.token, args.remote_root), indent=2))
     elif args.cmd == "params":
         print(json.dumps({"params": wc.get_param_registry(args.stage)}, indent=2))
+    elif args.cmd == "diagnose":
+        print(
+            json.dumps(
+                {
+                    "anti_loop_policy": wc.ANTI_LOOP_POLICY,
+                    "matches": wc.get_troubleshooting_playbook(query=args.symptom, stage=args.stage),
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
     elif args.cmd == "split-2x2":
         order = wc.parse_grid_order(args.grid_order)
         files = wc.split_grid_2x2(Path(args.input), Path(args.out_dir), args.prefix, order, args.trim_border)

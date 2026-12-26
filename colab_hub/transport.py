@@ -4,16 +4,27 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import http.client
 import json
+import logging
+import ssl
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, TypeVar
 
 CHUNK_THRESHOLD_BYTES = 25 * 1024 * 1024  # 25 MB
 CHUNK_SIZE_BYTES = 20 * 1024 * 1024       # 20 MB (safely under Colab 45-50 MB proxy JSON cap)
 AGENT_HEADER = "colab-cli"
+TRANSIENT_HTTP_CODES = (429, 502, 503, 504)
+DEFAULT_RETRIES = 3
+DEFAULT_BACKOFF_BASE_S = 1.0
+DEFAULT_BACKOFF_MAX_S = 8.0
+
+_LOG = logging.getLogger(__name__)
+_T = TypeVar("_T")
 
 
 class ProxyAuthExpiredError(RuntimeError):
@@ -79,6 +90,51 @@ def _check_http_error(
                 raise ProxyAuthExpiredError(f"Colab proxy token expired or runtime gone (404) for {url}") from exc
 
 
+def _is_retryable_error(exc: BaseException) -> bool:
+    if isinstance(exc, ProxyAuthExpiredError):
+        return False
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in TRANSIENT_HTTP_CODES
+    if isinstance(exc, (TimeoutError, http.client.IncompleteRead, http.client.RemoteDisconnected, ConnectionError)):
+        return True
+    if isinstance(exc, urllib.error.URLError):
+        reason = exc.reason
+        if isinstance(reason, ssl.SSLCertVerificationError):
+            return False
+        return True
+    return False
+
+
+def _retry_with_backoff(
+    label: str,
+    fn: Callable[[], _T],
+    *,
+    retries: int = DEFAULT_RETRIES,
+    base_delay_s: float = DEFAULT_BACKOFF_BASE_S,
+    max_delay_s: float = DEFAULT_BACKOFF_MAX_S,
+) -> _T:
+    """Retry idempotent Colab proxy HTTP calls on transient timeouts, disconnects, IncompleteRead, or 5xx."""
+    attempt = 0
+    while True:
+        try:
+            return fn()
+        except Exception as exc:
+            if attempt >= retries or not _is_retryable_error(exc):
+                raise
+            delay = min(max_delay_s, base_delay_s * (2 ** attempt))
+            attempt += 1
+            _LOG.warning(
+                "Transient Colab proxy error on %s (%s: %s); retrying %d/%d in %.1fs",
+                label,
+                type(exc).__name__,
+                exc,
+                attempt,
+                retries,
+                delay,
+            )
+            time.sleep(delay)
+
+
 def ensure_dir(colab_url: str, token: str, remote_dir: str, timeout: int = 30) -> None:
     """Create nested directories on Colab via Jupyter Contents API (one level per PUT)."""
     parts = [p for p in remote_dir.strip("/").split("/") if p]
@@ -93,13 +149,17 @@ def ensure_dir(colab_url: str, token: str, remote_dir: str, timeout: int = 30) -
             method="PUT",
             headers=_headers(token, {"Content-Type": "application/json"}),
         )
-        try:
-            with urllib.request.urlopen(req, timeout=timeout):
-                pass
-        except urllib.error.HTTPError as exc:
-            _check_http_error(exc, colab_url, token, url, treat_404_as_auth=True)
-            if exc.code not in (200, 201, 409):
-                raise
+
+        def _do_mkdir(r: urllib.request.Request = req, u: str = url) -> None:
+            try:
+                with urllib.request.urlopen(r, timeout=timeout):
+                    pass
+            except urllib.error.HTTPError as exc:
+                _check_http_error(exc, colab_url, token, u, treat_404_as_auth=True)
+                if exc.code not in (200, 201, 409):
+                    raise
+
+        _retry_with_backoff(f"ensure_dir({cur})", _do_mkdir)
 
 
 def put_bytes(colab_url: str, token: str, raw: bytes, remote_path: str, timeout: int = 180) -> dict[str, Any]:
@@ -119,12 +179,16 @@ def put_bytes(colab_url: str, token: str, raw: bytes, remote_path: str, timeout:
         method="PUT",
         headers=_headers(token, {"Content-Type": "application/json"}),
     )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        _check_http_error(exc, colab_url, token, url, treat_404_as_auth=True)
-        raise
+
+    def _do_put() -> dict[str, Any]:
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            _check_http_error(exc, colab_url, token, url, treat_404_as_auth=True)
+            raise
+
+    return _retry_with_backoff(f"put_bytes({remote})", _do_put)
 
 
 def put_text(colab_url: str, token: str, text: str, remote_path: str, timeout: int = 60) -> dict[str, Any]:
@@ -202,12 +266,16 @@ def get_bytes(
     url = f"{colab_url.rstrip('/')}/files/{urllib.parse.quote(remote, safe='/')}"
     extra = {"Range": range_header} if range_header else None
     req = urllib.request.Request(url, headers=_headers(token, extra))
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.read()
-    except urllib.error.HTTPError as exc:
-        _check_http_error(exc, colab_url, token, url, treat_404_as_auth=False)
-        raise
+
+    def _do_get() -> bytes:
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read()
+        except urllib.error.HTTPError as exc:
+            _check_http_error(exc, colab_url, token, url, treat_404_as_auth=False)
+            raise
+
+    return _retry_with_backoff(f"get_bytes({remote})", _do_get)
 
 
 def download_file(colab_url: str, token: str, remote_path: str, local_path: Path, timeout: int = 180) -> int:
@@ -228,16 +296,20 @@ def list_dir(colab_url: str, token: str, remote_dir: str, timeout: int = 20) -> 
     remote = remote_dir.strip("/")
     url = f"{colab_url.rstrip('/')}/api/contents/{urllib.parse.quote(remote, safe='/')}"
     req = urllib.request.Request(url, headers=_headers(token))
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
-            content = payload.get("content")
-            return content if isinstance(content, list) else []
-    except urllib.error.HTTPError as exc:
-        _check_http_error(exc, colab_url, token, url, treat_404_as_auth=False)
-        if exc.code == 404:
-            return []
-        raise
+
+    def _do_list() -> list[dict[str, Any]]:
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+                content = payload.get("content")
+                return content if isinstance(content, list) else []
+        except urllib.error.HTTPError as exc:
+            _check_http_error(exc, colab_url, token, url, treat_404_as_auth=False)
+            if exc.code == 404:
+                return []
+            raise
+
+    return _retry_with_backoff(f"list_dir({remote})", _do_list)
 
 
 def get_text_tail(colab_url: str, token: str, remote_path: str, tail_bytes: int = 8192, timeout: int = 30) -> str:
@@ -264,14 +336,18 @@ def remote_exists(colab_url: str, token: str, remote_path: str, timeout: int = 1
     remote = remote_path.lstrip("/")
     url = f"{colab_url.rstrip('/')}/api/contents/{urllib.parse.quote(remote, safe='/')}?content=0"
     req = urllib.request.Request(url, headers=_headers(token))
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.status == 200
-    except urllib.error.HTTPError as exc:
-        _check_http_error(exc, colab_url, token, url, treat_404_as_auth=False)
-        if exc.code == 404:
-            return False
-        raise
+
+    def _do_exists() -> bool:
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.status == 200
+        except urllib.error.HTTPError as exc:
+            _check_http_error(exc, colab_url, token, url, treat_404_as_auth=False)
+            if exc.code == 404:
+                return False
+            raise
+
+    return _retry_with_backoff(f"remote_exists({remote})", _do_exists)
 
 
 def extract_json_object(text: str) -> dict[str, Any]:
