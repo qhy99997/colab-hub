@@ -1,0 +1,88 @@
+{
+  "host": "127.0.0.1",
+  "port": 18790,
+  "max_concurrent_gpus": 1,
+  "adopt_blank_external_gpus": true,
+  "token_refresh_margin_sec": 600,
+  "reaper_interval_sec": 15.0,
+  "job_poll_interval_sec": 2.0,
+  "heartbeat_stale_sec": 120.0,
+  "max_retained_jobs": 200,
+  "proxy": null,
+  "comfy3d_root": "toolkits/colab-comfy3d",
+  "sfx_root": "toolkits/colab-sfx",
+  "pools": {
+    "comfy3d": {
+      "name": "comfy3d",
+      "accelerator": "L4",
+      "variant": "GPU",
+      "high_mem": false,
+      "max_runtimes": 1,
+      "idle_ttl_sec": 1200,
+      "description": "Dedicated L4 GPU pool for ComfyUI 3D workflows (TRELLIS.2 / Direct3D-v3 / UltraTex / Pixal3D)."
+    },
+    "sfx": {
+      "name": "sfx",
+      "accelerator": "L4",
+      "variant": "GPU",
+      "high_mem": false,
+      "max_runtimes": 1,
+      "idle_ttl_sec": 900,
+      "description": "L4 GPU pool for colab-sfx (stable-audio-open-small / 1.0); bidirectionally co-hosts with comfy3d on a single L4."
+    },
+    "sfx_t4": {
+      "name": "sfx_t4",
+      "accelerator": "T4",
+      "variant": "GPU",
+      "high_mem": false,
+      "max_runtimes": 1,
+      "idle_ttl_sec": 900,
+      "description": "Optional T4 GPU pool for colab-sfx when explicitly requested via accelerator='T4'."
+    },
+    "sfx_cpu": {
+      "name": "sfx_cpu",
+      "accelerator": "NONE",
+      "variant": "DEFAULT",
+      "high_mem": false,
+      "max_runtimes": 1,
+      "idle_ttl_sec": 900,
+      "description": "CPU pool for colab-sfx when running alongside a warm GPU runtime without evicting it."
+    },
+    "general": {
+      "name": "general",
+      "accelerator": "NONE",
+      "variant": "DEFAULT",
+      "high_mem": false,
+      "max_runtimes": 1,
+      "idle_ttl_sec": 900,
+      "description": "General-purpose CPU pool for ad-hoc Python execution and long scripts."
+    },
+    "general_t4": {
+      "name": "general_t4",
+      "accelerator": "T4",
+      "variant": "GPU",
+      "high_mem": false,
+      "max_runtimes": 1,
+      "idle_ttl_sec": 900,
+      "description": "On-demand T4 GPU pool for general Python workloads."
+    },
+    "general_l4": {
+      "name": "general_l4",
+      "accelerator": "L4",
+      "variant": "GPU",
+      "high_mem": false,
+      "max_runtimes": 1,
+      "idle_ttl_sec": 900,
+      "description": "On-demand L4 GPU pool for general Python workloads (isolated from comfy3d)."
+    },
+    "general_a100": {
+      "name": "general_a100",
+      "accelerator": "A100",
+      "variant": "GPU",
+      "high_mem": false,
+      "max_runtimes": 1,
+      "idle_ttl_sec": 900,
+      "description": "On-demand A100 GPU pool for heavy general Python workloads."
+    }
+  }
+}

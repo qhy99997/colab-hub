@@ -1,0 +1,385 @@
+{
+  "1": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "front.png"
+    }
+  },
+  "2": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "left.png"
+    }
+  },
+  "3": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "back.png"
+    }
+  },
+  "4": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "right.png"
+    }
+  },
+  "5": {
+    "class_type": "LoadBackgroundRemovalModel",
+    "inputs": {
+      "bg_removal_name": "birefnet_v2_dis5k_bf16.safetensors"
+    }
+  },
+  "6": {
+    "class_type": "RemoveBackground",
+    "inputs": {
+      "bg_removal_model": ["5", 0],
+      "image": ["1", 0],
+      "resolution": 1024
+    }
+  },
+  "7": {
+    "class_type": "RemoveBackground",
+    "inputs": {
+      "bg_removal_model": ["5", 0],
+      "image": ["2", 0],
+      "resolution": 1024
+    }
+  },
+  "8": {
+    "class_type": "RemoveBackground",
+    "inputs": {
+      "bg_removal_model": ["5", 0],
+      "image": ["3", 0],
+      "resolution": 1024
+    }
+  },
+  "9": {
+    "class_type": "RemoveBackground",
+    "inputs": {
+      "bg_removal_model": ["5", 0],
+      "image": ["4", 0],
+      "resolution": 1024
+    }
+  },
+  "10": {
+    "class_type": "ImageCropToMask",
+    "inputs": {
+      "images": ["1", 0],
+      "masks": ["6", 0],
+      "width": 1024,
+      "height": 1024,
+      "pad_factor": 1.1,
+      "grow_mask": 0,
+      "background": "#000000"
+    }
+  },
+  "11": {
+    "class_type": "ImageCropToMask",
+    "inputs": {
+      "images": ["2", 0],
+      "masks": ["7", 0],
+      "width": 1024,
+      "height": 1024,
+      "pad_factor": 1.1,
+      "grow_mask": 0,
+      "background": "#000000"
+    }
+  },
+  "12": {
+    "class_type": "ImageCropToMask",
+    "inputs": {
+      "images": ["3", 0],
+      "masks": ["8", 0],
+      "width": 1024,
+      "height": 1024,
+      "pad_factor": 1.1,
+      "grow_mask": 0,
+      "background": "#000000"
+    }
+  },
+  "13": {
+    "class_type": "ImageCropToMask",
+    "inputs": {
+      "images": ["4", 0],
+      "masks": ["9", 0],
+      "width": 1024,
+      "height": 1024,
+      "pad_factor": 1.1,
+      "grow_mask": 0,
+      "background": "#000000"
+    }
+  },
+  "14": {
+    "class_type": "CLIPVisionLoader",
+    "inputs": {
+      "clip_name": "dino_v3_L_naf_fp32.safetensors"
+    }
+  },
+  "15": {
+    "class_type": "UNETLoader",
+    "inputs": {
+      "unet_name": "pixal3d_multiview_int8_convrot.safetensors",
+      "weight_dtype": "default"
+    }
+  },
+  "15a": {
+    "class_type": "ModelAttentionBackend",
+    "inputs": {
+      "model": ["15", 0],
+      "attention": "comfy kitchen attention"
+    }
+  },
+  "16": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "trellis_2_shape_vae_bf16.safetensors"
+    }
+  },
+  "18": {
+    "class_type": "Pixal3DMultiViewConditioning",
+    "inputs": {
+      "clip_vision_model": ["14", 0],
+      "fov": 20.0,
+      "front": ["10", 0],
+      "left": ["11", 0],
+      "back": ["12", 0],
+      "right": ["13", 0]
+    }
+  },
+  "19": {
+    "class_type": "EmptyTrellis2LatentStructure",
+    "inputs": {
+      "batch_size": 1
+    }
+  },
+  "20": {
+    "class_type": "CFGOverride",
+    "inputs": {
+      "model": ["15a", 0],
+      "cfg": 1.0,
+      "start_percent": 0.667,
+      "end_percent": 1.0
+    }
+  },
+  "21": {
+    "class_type": "RescaleCFG",
+    "inputs": {
+      "model": ["20", 0],
+      "multiplier": 0.7
+    }
+  },
+  "22": {
+    "class_type": "ModelSamplingSD3",
+    "inputs": {
+      "model": ["21", 0],
+      "shift": 5.0
+    }
+  },
+  "23": {
+    "class_type": "KSampler",
+    "inputs": {
+      "model": ["22", 0],
+      "positive": ["18", 0],
+      "negative": ["18", 1],
+      "latent_image": ["19", 0],
+      "seed": 42,
+      "steps": 12,
+      "cfg": 7.5,
+      "sampler_name": "euler",
+      "scheduler": "normal",
+      "denoise": 1.0
+    }
+  },
+  "24": {
+    "class_type": "VaeDecodeStructureTrellis2",
+    "inputs": {
+      "samples": ["23", 0],
+      "vae": ["16", 0],
+      "resolution": "32"
+    }
+  },
+  "25": {
+    "class_type": "Trellis2ShapeStage",
+    "inputs": {
+      "positive": ["18", 0],
+      "negative": ["18", 1],
+      "voxel": ["24", 0]
+    }
+  },
+  "26": {
+    "class_type": "CFGOverride",
+    "inputs": {
+      "model": ["15a", 0],
+      "cfg": 1.0,
+      "start_percent": 0.769,
+      "end_percent": 1.0
+    }
+  },
+  "27": {
+    "class_type": "RescaleCFG",
+    "inputs": {
+      "model": ["26", 0],
+      "multiplier": 0.5
+    }
+  },
+  "28": {
+    "class_type": "KSampler",
+    "inputs": {
+      "model": ["27", 0],
+      "positive": ["25", 0],
+      "negative": ["25", 1],
+      "latent_image": ["25", 2],
+      "seed": 42,
+      "steps": 18,
+      "cfg": 7.5,
+      "sampler_name": "euler",
+      "scheduler": "normal",
+      "denoise": 1.0
+    }
+  },
+  "29": {
+    "class_type": "Trellis2UpsampleStage",
+    "inputs": {
+      "positive": ["25", 0],
+      "negative": ["25", 1],
+      "shape_latent": ["28", 0],
+      "vae": ["16", 0],
+      "target_resolution": 1024
+    }
+  },
+  "30": {
+    "class_type": "KSampler",
+    "inputs": {
+      "model": ["27", 0],
+      "positive": ["29", 0],
+      "negative": ["29", 1],
+      "latent_image": ["29", 2],
+      "seed": 42,
+      "steps": 12,
+      "cfg": 7.5,
+      "sampler_name": "euler",
+      "scheduler": "simple",
+      "denoise": 1.0
+    }
+  },
+  "31": {
+    "class_type": "VaeDecodeShapeTrellis",
+    "inputs": {
+      "samples": ["30", 0],
+      "vae": ["16", 0]
+    }
+  },
+  "32": {
+    "class_type": "RemeshMesh",
+    "inputs": {
+      "mesh": ["31", 0],
+      "resolution": 512,
+      "sign_mode": "solid",
+      "sign_mode.fill": 20.0,
+      "sign_mode.qef": true,
+      "band": 1.0,
+      "project_back": 0.0,
+      "fix_poles": false,
+      "smooth_iters": 1,
+      "drop_small_components": 0.01,
+      "precluster_max_verts": 20000000
+    }
+  },
+  "33": {
+    "class_type": "DecimateMesh",
+    "inputs": {
+      "mesh": ["32", 0],
+      "target_face_count": 30000,
+      "placement_mode": "qem",
+      "placement_mode.line_quadric_weight": 0.5,
+      "placement_mode.feature_edge_quadric_weight": 10.0,
+      "placement_mode.feature_edge_min_dihedral_deg": 35.0,
+      "placement_mode.clamp_v_to_edge": true
+    }
+  },
+  "34": {
+    "class_type": "MeshSmoothNormals",
+    "inputs": {
+      "mesh": ["33", 0],
+      "crease_angle": 45.0
+    }
+  },
+  "35": {
+    "class_type": "UnwrapMesh",
+    "inputs": {
+      "mesh": ["34", 0],
+      "segmenter": "pec",
+      "resolution": 2048,
+      "padding": 2,
+      "weld_distance": 0.0002
+    }
+  },
+  "36": {
+    "class_type": "SaveGLB",
+    "_meta": {"title": "save_glb_final"},
+    "inputs": {
+      "mesh": ["35", 0],
+      "filename_prefix": "3d/out_mv_white"
+    }
+  },
+  "37": {
+    "class_type": "CreateCameraOrbit",
+    "inputs": {
+      "camera_info": ["35", 0],
+      "count": 4,
+      "yaw": 360.0,
+      "pitch": 0.0,
+      "poles": "none"
+    }
+  },
+  "38": {
+    "class_type": "RenderMesh",
+    "inputs": {
+      "mesh": ["35", 0],
+      "mode": "solid",
+      "width": 512,
+      "height": 512,
+      "background": "#484852",
+      "camera_info": ["37", 0]
+    }
+  },
+  "39": {
+    "class_type": "SaveImage",
+    "_meta": {"title": "save_preview_side"},
+    "inputs": {
+      "images": ["38", 0],
+      "filename_prefix": "3d/out_mv_side"
+    }
+  },
+  "40": {
+    "class_type": "CreateCameraOrbit",
+    "inputs": {
+      "camera_info": ["35", 0],
+      "count": 2,
+      "yaw": 180.0,
+      "pitch": 0.0,
+      "poles": "none",
+      "start_yaw": 35.0,
+      "start_pitch": 40.0
+    }
+  },
+  "41": {
+    "class_type": "RenderMesh",
+    "inputs": {
+      "mesh": ["35", 0],
+      "mode": "solid",
+      "width": 512,
+      "height": 512,
+      "background": "#484852",
+      "camera_info": ["40", 0]
+    }
+  },
+  "42": {
+    "class_type": "SaveImage",
+    "_meta": {"title": "save_preview_iso"},
+    "inputs": {
+      "images": ["41", 0],
+      "filename_prefix": "3d/out_mv_iso"
+    }
+  }
+}

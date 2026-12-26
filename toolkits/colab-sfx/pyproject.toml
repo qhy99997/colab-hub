@@ -1,0 +1,19 @@
+[project]
+name = "colab-sfx"
+version = "1.0.0"
+description = "Colab batch text-to-SFX pipeline (stable-audio-open-small) and local zero-FFmpeg Godot WAV post-processor."
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=2.0",
+    "scipy>=1.14",
+    "soundfile>=0.13",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["client", "colab"]

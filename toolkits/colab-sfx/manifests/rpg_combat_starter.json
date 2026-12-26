@@ -1,0 +1,73 @@
+{
+  "batch_name": "rpg_combat_starter",
+  "model": "stabilityai/stable-audio-open-small",
+  "default_variants": 3,
+  "default_seconds_total": 2.0,
+  "default_profile": "sfx_3d",
+  "jobs": [
+    {
+      "id": "greatsword_auto_slash",
+      "prompt": "Heavy steel greatsword fast downward swing whoosh cutting through air with subtle metallic ring, dry game foley, single crisp one-shot, no music",
+      "seconds_total": 1.8,
+      "profile": "sfx_3d",
+      "max_duration_sec": 1.4,
+      "seed": 4101
+    },
+    {
+      "id": "greatsword_w_heavy_impact",
+      "prompt": "Massive iron greatsword slamming onto stone ground, deep punchy shockwave impact with metallic clang, dry game combat sound effect, single hit, no music",
+      "seconds_total": 2.5,
+      "profile": "sfx_3d",
+      "max_duration_sec": 2.0,
+      "seed": 4110
+    },
+    {
+      "id": "shield_q_bash_hit",
+      "prompt": "Heavy iron shield bashing metal armor, solid punchy thud and short steel clank, dry game combat SFX, single hit, no music",
+      "seconds_total": 1.8,
+      "profile": "sfx_3d",
+      "max_duration_sec": 1.3,
+      "seed": 4120
+    },
+    {
+      "id": "shield_w_block_clang",
+      "prompt": "Sharp sword blade deflecting off heavy steel tower shield, crisp metallic parry clang with short resonance, dry studio foley, single impact, no music",
+      "seconds_total": 2.0,
+      "profile": "sfx_3d",
+      "max_duration_sec": 1.6,
+      "seed": 4130
+    },
+    {
+      "id": "staff_q_lightning_cast",
+      "prompt": "Sharp crackling electric lightning spear launch, snappy arcane zap and short thunder snap, dry fantasy RPG combat sound effect, single cast, no music",
+      "seconds_total": 2.2,
+      "profile": "sfx_3d",
+      "max_duration_sec": 1.8,
+      "seed": 4140
+    },
+    {
+      "id": "relic_frost_stasis",
+      "prompt": "Crystalline ice freezing flash, crisp glassy frost shatter and chilling crystalline chime, dry RPG spell sound effect, single burst, no music",
+      "seconds_total": 2.5,
+      "profile": "sfx_3d",
+      "max_duration_sec": 2.2,
+      "seed": 4150
+    },
+    {
+      "id": "footstep_stone_boot",
+      "prompt": "Single heavy leather armor boot footstep landing firmly on dry cobblestone, short close mic foley, single step, no reverb, no music",
+      "seconds_total": 1.0,
+      "profile": "sfx_3d",
+      "max_duration_sec": 0.5,
+      "seed": 4160
+    },
+    {
+      "id": "ui_button_click",
+      "prompt": "Clean tactile RPG menu button click combining soft carved stone tap and subtle wood latch, very short crisp UI sound effect, dry, no reverb, no music",
+      "seconds_total": 1.0,
+      "profile": "sfx_2d",
+      "max_duration_sec": 0.4,
+      "seed": 4190
+    }
+  ]
+}

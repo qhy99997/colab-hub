@@ -1,0 +1,33 @@
+[project]
+name = "colab-hub"
+version = "1.0.0"
+description = "Unified local Google Colab GPU/CPU scheduler, daemon, CLI, and MCP gateway bundling ComfyUI 3D and SFX toolkits."
+requires-python = ">=3.12"
+dependencies = [
+    "google-colab-cli",
+    "jupyter-kernel-client",
+    "mcp>=1.6.0",
+    "Pillow>=10.0.0",
+    "filelock>=3.20.0",
+    "requests>=2.31.0",
+    "numpy>=2.0",
+    "scipy>=1.14",
+    "soundfile>=0.13",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+colab-hub = "colab_hub.cli:main"
+colab-hub-daemon = "colab_hub.daemon:main"
+colab-hub-mcp = "colab_hub.mcp_server:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["colab_hub"]

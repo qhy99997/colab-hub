@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "colab": {
+      "command": "uv",
+      "args": [
+        "run",
+        "--quiet",
+        "--directory", "${PLUGIN_ROOT}",
+        "--no-sync",
+        "colab-hub-mcp"
+      ]
+    }
+  }
+}

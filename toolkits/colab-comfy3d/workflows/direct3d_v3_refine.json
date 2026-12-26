@@ -1,0 +1,289 @@
+{
+  "1": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "input.png"
+    }
+  },
+  "2": {
+    "class_type": "LoadBackgroundRemovalModel",
+    "inputs": {
+      "bg_removal_name": "birefnet_v2_dis5k_bf16.safetensors"
+    }
+  },
+  "3": {
+    "class_type": "RemoveBackground",
+    "inputs": {
+      "bg_removal_model": ["2", 0],
+      "image": ["1", 0],
+      "resolution": 1024
+    }
+  },
+  "3a": {
+    "class_type": "ResizeAndPadImage",
+    "inputs": {
+      "image": ["1", 0],
+      "target_width": 1024,
+      "target_height": 1024,
+      "padding_color": "white",
+      "interpolation": "area"
+    }
+  },
+  "3b": {
+    "class_type": "MaskToImage",
+    "inputs": {
+      "mask": ["3", 0]
+    }
+  },
+  "3c": {
+    "class_type": "ResizeAndPadImage",
+    "inputs": {
+      "image": ["3b", 0],
+      "target_width": 1024,
+      "target_height": 1024,
+      "padding_color": "black",
+      "interpolation": "area"
+    }
+  },
+  "3d": {
+    "class_type": "ImageToMask",
+    "inputs": {
+      "image": ["3c", 0],
+      "channel": "red"
+    }
+  },
+  "4": {
+    "class_type": "Load3DAdvanced",
+    "inputs": {
+      "model_file": "coarse.glb",
+      "viewport_state": "",
+      "width": 1024,
+      "height": 1024
+    }
+  },
+  "5": {
+    "class_type": "Get3DComponents",
+    "inputs": {
+      "model_3d": ["4", 0]
+    }
+  },
+  "6": {
+    "class_type": "CLIPVisionLoader",
+    "inputs": {
+      "clip_name": "dino_v3_vit_h_bf16.safetensors"
+    }
+  },
+  "7": {
+    "class_type": "UNETLoader",
+    "inputs": {
+      "unet_name": "direct3d_v3_1.1_512_int8_convrot.safetensors",
+      "weight_dtype": "default"
+    }
+  },
+  "8": {
+    "class_type": "UNETLoader",
+    "inputs": {
+      "unet_name": "direct3d_v3_1.1_1024_int8_convrot.safetensors",
+      "weight_dtype": "default"
+    }
+  },
+  "9": {
+    "class_type": "ModelAttentionBackend",
+    "inputs": {
+      "model": ["7", 0],
+      "attention": "comfy kitchen attention"
+    }
+  },
+  "10": {
+    "class_type": "ModelAttentionBackend",
+    "inputs": {
+      "model": ["8", 0],
+      "attention": "comfy kitchen attention"
+    }
+  },
+  "11": {
+    "class_type": "Direct3DV3Conditioning",
+    "inputs": {
+      "clip_vision": ["6", 0],
+      "resolution": "512",
+      "mesh": ["5", 0],
+      "front_image": ["3a", 0],
+      "front_mask": ["3d", 0]
+    }
+  },
+  "12": {
+    "class_type": "CFGOverride",
+    "inputs": {
+      "model": ["9", 0],
+      "cfg": 4.0,
+      "start_percent": 0.1,
+      "end_percent": 0.9
+    }
+  },
+  "13": {
+    "class_type": "KSampler",
+    "inputs": {
+      "model": ["12", 0],
+      "positive": ["11", 0],
+      "negative": ["11", 1],
+      "latent_image": ["11", 2],
+      "seed": 2026,
+      "steps": 15,
+      "cfg": 1.0,
+      "sampler_name": "lcm",
+      "scheduler": "simple",
+      "denoise": 1.0
+    }
+  },
+  "14": {
+    "class_type": "Direct3DV3UpsampleStage",
+    "inputs": {
+      "positive": ["11", 0],
+      "samples": ["13", 0],
+      "resolution": "1024"
+    }
+  },
+  "15": {
+    "class_type": "CFGOverride",
+    "inputs": {
+      "model": ["10", 0],
+      "cfg": 4.0,
+      "start_percent": 0.1,
+      "end_percent": 0.9
+    }
+  },
+  "16": {
+    "class_type": "KSampler",
+    "inputs": {
+      "model": ["15", 0],
+      "positive": ["14", 0],
+      "negative": ["14", 1],
+      "latent_image": ["14", 2],
+      "seed": 2026,
+      "steps": 15,
+      "cfg": 1.0,
+      "sampler_name": "lcm",
+      "scheduler": "simple",
+      "denoise": 1.0
+    }
+  },
+  "17": {
+    "class_type": "Direct3DV3Decode",
+    "inputs": {
+      "samples": ["16", 0]
+    }
+  },
+  "18": {
+    "class_type": "RemeshMesh",
+    "inputs": {
+      "mesh": ["17", 0],
+      "resolution": 512,
+      "sign_mode": "solid",
+      "sign_mode.fill": 20.0,
+      "sign_mode.qef": true,
+      "band": 1.0,
+      "project_back": 0.0,
+      "fix_poles": false,
+      "smooth_iters": 1,
+      "drop_small_components": 0.01,
+      "precluster_max_verts": 20000000
+    }
+  },
+  "19": {
+    "class_type": "DecimateMesh",
+    "inputs": {
+      "mesh": ["18", 0],
+      "target_face_count": 30000,
+      "placement_mode": "qem",
+      "placement_mode.line_quadric_weight": 0.5,
+      "placement_mode.feature_edge_quadric_weight": 10.0,
+      "placement_mode.feature_edge_min_dihedral_deg": 35.0,
+      "placement_mode.clamp_v_to_edge": true
+    }
+  },
+  "20": {
+    "class_type": "MeshSmoothNormals",
+    "inputs": {
+      "mesh": ["19", 0],
+      "crease_angle": 45.0
+    }
+  },
+  "21": {
+    "class_type": "UnwrapMesh",
+    "inputs": {
+      "mesh": ["20", 0],
+      "segmenter": "pec",
+      "resolution": 2048,
+      "padding": 2,
+      "weld_distance": 0.0002
+    }
+  },
+  "22": {
+    "class_type": "SaveGLB",
+    "_meta": {"title": "save_glb_final"},
+    "inputs": {
+      "mesh": ["21", 0],
+      "filename_prefix": "3d/out_refined_white"
+    }
+  },
+  "23": {
+    "class_type": "CreateCameraOrbit",
+    "inputs": {
+      "camera_info": ["21", 0],
+      "count": 4,
+      "yaw": 360.0,
+      "pitch": 0.0,
+      "poles": "none"
+    }
+  },
+  "24": {
+    "class_type": "RenderMesh",
+    "inputs": {
+      "mesh": ["21", 0],
+      "mode": "solid",
+      "width": 512,
+      "height": 512,
+      "background": "#484852",
+      "camera_info": ["23", 0]
+    }
+  },
+  "25": {
+    "class_type": "SaveImage",
+    "_meta": {"title": "save_preview_side"},
+    "inputs": {
+      "images": ["24", 0],
+      "filename_prefix": "3d/out_refined_side"
+    }
+  },
+  "26": {
+    "class_type": "CreateCameraOrbit",
+    "inputs": {
+      "camera_info": ["21", 0],
+      "count": 2,
+      "yaw": 180.0,
+      "pitch": 0.0,
+      "poles": "none",
+      "start_yaw": 35.0,
+      "start_pitch": 40.0
+    }
+  },
+  "27": {
+    "class_type": "RenderMesh",
+    "inputs": {
+      "mesh": ["21", 0],
+      "mode": "solid",
+      "width": 512,
+      "height": 512,
+      "background": "#484852",
+      "camera_info": ["26", 0]
+    }
+  },
+  "28": {
+    "class_type": "SaveImage",
+    "_meta": {"title": "save_preview_iso"},
+    "inputs": {
+      "images": ["27", 0],
+      "filename_prefix": "3d/out_refined_iso"
+    }
+  }
+}

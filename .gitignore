@@ -1,0 +1,33 @@
+# Local runtime state, daemon tokens, logs, and user config
+state/
+config.json
+
+# Python environments, caches, and build outputs
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+build/
+
+# Generated assets, scratch outputs, and audio/3D samples
+samples/
+outputs/
+.scratch/
+*.wav
+*.flac
+*.ogg
+*.mp3
+*.m4a
+*.glb
+
+# Local environment secrets and OS metadata
+.env
+.env.*
+!.env.example
+.DS_Store
+Thumbs.db

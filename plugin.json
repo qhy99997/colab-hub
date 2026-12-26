@@ -1,0 +1,12 @@
+{
+  "name": "colab-hub",
+  "displayName": "Colab Hub",
+  "version": "1.0.0",
+  "description": "Unified local Google Colab GPU/CPU scheduler and MCP gateway, bundling ComfyUI 3D asset generation (TRELLIS.2, Direct3D-v3, UltraTex, Pixal3D), SFX batch generation (stable-audio-open) with Godot WAV cleanup, and unlimited-duration Python execution.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "查看 Colab CCU 余额、当前显卡算力池状态和排队任务",
+    "用 colab-comfy3d 队列提交概念图生成带 2K PBR 贴图的 3D GLB 模型",
+    "用 colab-sfx 批量生成短音效并自动清洗为 Godot 16-bit PCM WAV"
+  ]
+}

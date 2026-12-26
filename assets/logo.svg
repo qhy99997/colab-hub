@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="16" y1="16" x2="112" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E293B"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="topFace" x1="64" y1="26" x2="64" y2="62" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FBBF24"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
+    </linearGradient>
+    <linearGradient id="leftFace" x1="30" y1="46" x2="64" y2="98" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#0284C7"/>
+    </linearGradient>
+    <linearGradient id="rightFace" x1="98" y1="46" x2="64" y2="98" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#818CF8"/>
+      <stop offset="100%" stop-color="#4F46E5"/>
+    </linearGradient>
+  </defs>
+  <rect x="14" y="14" width="100" height="100" rx="22" fill="url(#bg)" stroke="#475569" stroke-width="2.5"/>
+  <polygon points="64,28 96,46 64,64 32,46" fill="url(#topFace)"/>
+  <polygon points="32,46 64,64 64,100 32,82" fill="url(#leftFace)"/>
+  <polygon points="96,46 64,64 64,100 96,82" fill="url(#rightFace)"/>
+  <path d="M64 28 L96 46 L96 82 L64 100 L32 82 L32 46 Z" stroke="#F8FAFC" stroke-width="2.5" stroke-linejoin="round"/>
+  <path d="M32 46 L64 64 L96 46 M64 64 L64 100" stroke="#F8FAFC" stroke-width="2.5" stroke-linejoin="round"/>
+  <circle cx="64" cy="64" r="4.5" fill="#F8FAFC"/>
+</svg>
