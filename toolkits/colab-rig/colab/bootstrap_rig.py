@@ -56,8 +56,8 @@ FORBIDDEN_NATIVE_PACKAGES: tuple[str, ...] = (
 
 # Runtime dependencies required by SkinTokens inference (`src/*` and `bpy_server.py`).
 CORE_REQUIREMENTS: tuple[str, ...] = (
-    "transformers>=4.57.0",
-    "diffusers>=0.35.0",
+    "transformers>=4.57.0,<5.0.0",
+    "diffusers>=0.35.0,<0.37.0",
     "python-box",
     "einops",
     "omegaconf",

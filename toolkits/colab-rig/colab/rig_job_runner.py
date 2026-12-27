@@ -256,6 +256,211 @@ def _normalize_points_unit(pts: np.ndarray) -> np.ndarray:
     return (p - p_min) / span
 
 
+def weld_coincident_vertices(
+    vertices: np.ndarray,
+    faces: np.ndarray | None = None,
+    *,
+    tol_ratio: float = 1e-5,
+) -> tuple[np.ndarray, np.ndarray | None, np.ndarray, int]:
+    """
+    Weld coincident vertices (e.g., glTF UV/normal seam splits at distance ~0) into unique
+    spatial clusters via cKDTree + union-find (falling back to quantized hashing if scipy is absent).
+
+    Returns `(welded_vertices, welded_faces, inverse_map, num_welded_groups)`.
+    """
+    verts = np.asarray(vertices, dtype=np.float64)
+    n_verts = int(verts.shape[0])
+    if n_verts == 0:
+        return (
+            verts.astype(np.float32),
+            faces.copy() if faces is not None else None,
+            np.zeros((0,), dtype=np.int64),
+            0,
+        )
+
+    span = max(float(np.max(verts.max(axis=0) - verts.min(axis=0))), 1e-6)
+    tol = span * float(tol_ratio)
+
+    try:
+        from scipy.spatial import cKDTree
+
+        pairs = cKDTree(verts).query_pairs(r=tol)
+        if not pairs:
+            inv = np.arange(n_verts, dtype=np.int64)
+            return verts.astype(np.float32), (faces.copy() if faces is not None else None), inv, 0
+
+        parent = list(range(n_verts))
+
+        def _find(x: int) -> int:
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        for i, j in pairs:
+            ri, rj = _find(int(i)), _find(int(j))
+            if ri != rj:
+                if ri < rj:
+                    parent[rj] = ri
+                else:
+                    parent[ri] = rj
+
+        roots = np.array([_find(i) for i in range(n_verts)], dtype=np.int64)
+        _, inverse_map, counts = np.unique(roots, return_inverse=True, return_counts=True)
+    except ImportError:
+        quant = np.round(verts / max(tol, 1e-12)).astype(np.int64)
+        _, inverse_map, counts = np.unique(quant, axis=0, return_inverse=True, return_counts=True)
+
+    n_unique = int(len(counts))
+    num_welded_groups = int(np.count_nonzero(counts > 1))
+    if num_welded_groups == 0:
+        inv = np.arange(n_verts, dtype=np.int64)
+        return verts.astype(np.float32), (faces.copy() if faces is not None else None), inv, 0
+
+    welded_sum = np.zeros((n_unique, 3), dtype=np.float64)
+    np.add.at(welded_sum, inverse_map, verts)
+    welded_verts = (welded_sum / counts[:, None]).astype(np.float32)
+
+    welded_faces: np.ndarray | None = None
+    if faces is not None:
+        f_arr = np.asarray(faces, dtype=np.int64)
+        if f_arr.size > 0:
+            mapped = inverse_map[f_arr]
+            non_degen = (mapped[:, 0] != mapped[:, 1]) & (mapped[:, 1] != mapped[:, 2]) & (mapped[:, 0] != mapped[:, 2])
+            welded_faces = mapped[non_degen].astype(np.int32)
+        else:
+            welded_faces = f_arr.astype(np.int32)
+
+    return welded_verts, welded_faces, inverse_map.astype(np.int64), num_welded_groups
+
+
+def sync_coincident_vertex_weights(
+    vertices: np.ndarray,
+    skin: np.ndarray,
+    *,
+    tol_ratio: float = 1e-5,
+) -> tuple[np.ndarray, int]:
+    """
+    Average skinning weights across coincident seam vertices so UV/normal-split duplicates
+    never diverge and tear the mesh open during animation.
+    """
+    skin_arr = np.asarray(skin, dtype=np.float32)
+    if skin_arr.ndim != 2 or skin_arr.shape[0] == 0:
+        return skin_arr.copy(), 0
+
+    _, _, inverse_map, num_groups = weld_coincident_vertices(vertices, None, tol_ratio=tol_ratio)
+    if num_groups == 0:
+        return skin_arr.copy(), 0
+
+    n_unique = int(inverse_map.max()) + 1
+    counts = np.bincount(inverse_map, minlength=n_unique).astype(np.float64)
+    sum_skin = np.zeros((n_unique, skin_arr.shape[1]), dtype=np.float64)
+    np.add.at(sum_skin, inverse_map, skin_arr)
+    mean_skin = (sum_skin / np.maximum(counts[:, None], 1.0)).astype(np.float32)
+    return mean_skin[inverse_map], num_groups
+
+
+def _build_open3d_voxel_pc(
+    norm_verts: np.ndarray,
+    welded_faces: np.ndarray,
+    *,
+    resolution: int = 196,
+) -> tuple[np.ndarray, float]:
+    """Build world-space voxel centers (`voxel.pc`, not integer `voxel.coords`) via Open3D."""
+    import open3d as o3d  # type: ignore
+
+    max_d = float(np.max(norm_verts.max(axis=0) - norm_verts.min(axis=0)))
+    voxel_size = max(max_d / max(int(resolution), 16), 1e-4)
+    mesh_o3d = o3d.geometry.TriangleMesh()
+    mesh_o3d.vertices = o3d.utility.Vector3dVector(np.asarray(norm_verts, dtype=np.float64))
+    mesh_o3d.triangles = o3d.utility.Vector3iVector(np.asarray(welded_faces, dtype=np.int32))
+    vgrid = o3d.geometry.VoxelGrid.create_from_triangle_mesh(mesh_o3d, voxel_size=voxel_size)
+    coords = np.array([pt.grid_index for pt in vgrid.get_voxels()], dtype=np.float64)
+    if coords.size == 0:
+        return np.asarray(norm_verts, dtype=np.float32).copy(), float(voxel_size)
+    voxel_pc = (np.asarray(vgrid.origin, dtype=np.float64) + (coords + 0.5) * voxel_size).astype(np.float32)
+    return voxel_pc, float(voxel_size)
+
+
+def apply_welded_voxel_postprocess(
+    asset: Any,
+    voxel_skin_fn: Any,
+    *,
+    resolution: int = 196,
+    tol_ratio: float = 1e-5,
+    voxel_builder: Any | None = None,
+) -> dict[str, Any]:
+    """
+    Apply scale-invariant, seam-welded `voxel_skin` anti-bleed filtering:
+      1. Welds coincident UV/normal-split seam vertices so upstream `voxel_skin`'s `0 < dist`
+         check cannot leave seam duplicates disconnected on separate UV islands.
+      2. Jointly normalizes welded vertices and joints into `[-1, 1]` so `mode='square'` distance
+         falloff is independent of asset world scale (meters vs normalized space).
+      3. Uses world-space voxel centers (`origin + (grid_index + 0.5) * voxel_size`) with proper
+         per-axis bounding extent (`axis=0`), fixing upstream's integer `voxel.coords` bug.
+    """
+    raw_skin = np.asarray(asset.skin, dtype=np.float32)
+    orig_verts = np.asarray(asset.vertices, dtype=np.float32)
+    orig_faces = np.asarray(asset.faces, dtype=np.int32)
+    joints = np.asarray(asset.joints, dtype=np.float32)
+
+    welded_verts, welded_faces, inverse_map, num_groups = weld_coincident_vertices(
+        orig_verts, orig_faces, tol_ratio=tol_ratio
+    )
+    if welded_faces is None or len(welded_faces) == 0:
+        return {
+            "applied": False,
+            "reason": "no_valid_faces_after_weld",
+            "orig_verts": int(len(orig_verts)),
+            "welded_verts": int(len(welded_verts)),
+            "welded_seam_groups": num_groups,
+        }
+
+    # Jointly normalize welded vertices and joints into [-1, 1] using mesh bounding box
+    v_min = welded_verts.min(axis=0).astype(np.float64)
+    v_max = welded_verts.max(axis=0).astype(np.float64)
+    center = 0.5 * (v_min + v_max)
+    half_span = max(0.5 * float(np.max(v_max - v_min)), 1e-6)
+    norm_verts = ((welded_verts.astype(np.float64) - center) / half_span).astype(np.float32)
+    norm_joints = ((joints.astype(np.float64) - center) / half_span).astype(np.float32)
+
+    builder = voxel_builder or _build_open3d_voxel_pc
+    grid_pc, voxel_size = builder(norm_verts, welded_faces, resolution=resolution)
+
+    welded_vskin = np.asarray(
+        voxel_skin_fn(
+            grid=0,
+            grid_coords=grid_pc,
+            joints=norm_joints,
+            vertices=norm_verts,
+            faces=welded_faces,
+            mode="square",
+            voxel_size=voxel_size,
+        ),
+        dtype=np.float32,
+    )
+    unpacked_vskin = welded_vskin[inverse_map]
+
+    combined = raw_skin * unpacked_vskin
+    row_sums = combined.sum(axis=1, keepdims=True)
+    valid_rows = row_sums[:, 0] > 1e-12
+    normalized = np.empty_like(combined)
+    normalized[valid_rows] = combined[valid_rows] / row_sums[valid_rows]
+    if not np.all(valid_rows):
+        raw_sums = raw_skin[~valid_rows].sum(axis=1, keepdims=True)
+        normalized[~valid_rows] = np.where(raw_sums > 1e-12, raw_skin[~valid_rows] / np.maximum(raw_sums, 1e-12), unpacked_vskin[~valid_rows])
+
+    asset.skin = normalized
+    return {
+        "applied": True,
+        "orig_verts": int(len(orig_verts)),
+        "welded_verts": int(len(welded_verts)),
+        "welded_seam_groups": num_groups,
+        "voxel_count": int(len(grid_pc)),
+        "voxel_size_norm": round(float(voxel_size), 6),
+    }
+
+
 def align_predicted_skin_to_original_skeleton(
     original_asset: Any,
     predicted_asset: Any,
@@ -281,11 +486,6 @@ def align_predicted_skin_to_original_skeleton(
 
     pred_skin = np.asarray(predicted_asset.skin, dtype=np.float32)
     pred_j = int(pred_skin.shape[1])
-    if pred_j != orig_j:
-        raise ValueError(
-            f"skin_only joint count mismatch: predicted skin has {pred_j} joints, "
-            f"original skeleton has {orig_j} joints."
-        )
 
     # Align vertex rows (direct 1:1 if vertex count matches; k-NN in normalized space otherwise)
     orig_verts = np.asarray(preserved.vertices, dtype=np.float32)
@@ -302,28 +502,81 @@ def align_predicted_skin_to_original_skeleton(
         vert_aligned_skin = pred_skin[nn_idx]
         vertex_mapping = "knn_fallback"
 
-    # Align joint columns if `Transform.order` reordered joints in `model_input_asset`
+    # Align joint columns by name (exact or subset, e.g. 52 deform bones -> 53-bone rig with non-deform Root)
+    # or fall back to normalized joint-position matching when counts differ / names are unavailable.
     model_names = (
         list(model_input_asset.joint_names)
         if (model_input_asset is not None and getattr(model_input_asset, "joint_names", None) is not None)
         else None
     )
+    orig_index_by_name = {name: idx for idx, name in enumerate(orig_names)}
     reordered = False
-    if model_names is not None and len(model_names) == orig_j and model_names != orig_names:
-        orig_index_by_name = {name: idx for idx, name in enumerate(orig_names)}
-        if all(name in orig_index_by_name for name in model_names):
-            col_aligned = np.zeros_like(vert_aligned_skin)
-            for pred_col, bname in enumerate(model_names):
-                col_aligned[:, orig_index_by_name[bname]] = vert_aligned_skin[:, pred_col]
-            vert_aligned_skin = col_aligned
-            reordered = True
+    column_mapping = "direct"
+    unmatched_orig_bones: list[str] = []
 
-    preserved.skin = limit_and_normalize_skin(vert_aligned_skin, max_influences=max_influences)
+    if model_names is not None and len(model_names) == pred_j and all(n in orig_index_by_name for n in model_names):
+        if pred_j == orig_j and model_names == orig_names:
+            aligned_skin = vert_aligned_skin
+        else:
+            aligned_skin = np.zeros((n_orig, orig_j), dtype=np.float32)
+            mapped_orig_indices: set[int] = set()
+            for pred_col, bname in enumerate(model_names):
+                dst_col = orig_index_by_name[bname]
+                aligned_skin[:, dst_col] += vert_aligned_skin[:, pred_col]
+                mapped_orig_indices.add(dst_col)
+            reordered = True
+            column_mapping = "name_subset" if pred_j != orig_j else "name_reorder"
+            unmatched_orig_bones = [orig_names[i] for i in range(orig_j) if i not in mapped_orig_indices]
+    elif pred_j == orig_j:
+        aligned_skin = vert_aligned_skin
+    else:
+        # Spatial joint-head fallback (e.g. model dropped root/helper bone during tokenization)
+        pred_joints = getattr(predicted_asset, "joints", None)
+        orig_joints = getattr(preserved, "joints", None)
+        if orig_joints is None and getattr(preserved, "matrix_local", None) is not None:
+            orig_joints = np.asarray(preserved.matrix_local, dtype=np.float32)[:, :3, 3]
+        if pred_joints is None or orig_joints is None or len(pred_joints) != pred_j or len(orig_joints) != orig_j:
+            raise ValueError(
+                f"skin_only joint count mismatch: predicted skin has {pred_j} joints, "
+                f"original skeleton has {orig_j} joints (and joint names/coordinates could not be aligned)."
+            )
+        p_norm = _normalize_points_unit(np.asarray(pred_joints, dtype=np.float32))
+        o_norm = _normalize_points_unit(np.asarray(orig_joints, dtype=np.float32))
+        # Greedy closest-pair 1-to-1 matching in normalized joint space
+        dists = np.linalg.norm(p_norm[:, None, :] - o_norm[None, :, :], axis=2)  # (pred_j, orig_j)
+        aligned_skin = np.zeros((n_orig, orig_j), dtype=np.float32)
+        used_orig: set[int] = set()
+        # Sort all (dist, pred_col, orig_col) pairs
+        order_pairs = np.argsort(dists, axis=None)
+        matched_pred: set[int] = set()
+        for flat_idx in order_pairs:
+            p_col = int(flat_idx // orig_j)
+            o_col = int(flat_idx % orig_j)
+            if p_col in matched_pred or o_col in used_orig:
+                continue
+            aligned_skin[:, o_col] += vert_aligned_skin[:, p_col]
+            matched_pred.add(p_col)
+            used_orig.add(o_col)
+            if len(matched_pred) == pred_j:
+                break
+        # Any remaining predicted column (if pred_j > orig_j) merges into its closest original joint
+        for p_col in range(pred_j):
+            if p_col not in matched_pred:
+                o_col = int(np.argmin(dists[p_col]))
+                aligned_skin[:, o_col] += vert_aligned_skin[:, p_col]
+        reordered = True
+        column_mapping = "spatial_nearest"
+        unmatched_orig_bones = [orig_names[i] for i in range(orig_j) if i not in used_orig]
+
+    preserved.skin = limit_and_normalize_skin(aligned_skin, max_influences=max_influences)
 
     return preserved, {
         "skeleton_preserved": True,
         "joint_count": orig_j,
+        "predicted_joint_count": pred_j,
         "reordered_columns": reordered,
+        "column_mapping": column_mapping,
+        "unmatched_original_bones": unmatched_orig_bones,
         "vertex_mapping": vertex_mapping,
     }
 
@@ -440,6 +693,8 @@ def build_rig_manifest(
     peak_vram_mib: float | None,
     warnings: list[str],
     candidates: list[dict[str, Any]] | None = None,
+    skin_only_meta: dict[str, Any] | None = None,
+    postprocess_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build structured `<prefix>_rig_manifest.json` payload."""
     has_textures = bool(
@@ -475,6 +730,10 @@ def build_rig_manifest(
     }
     if candidates is not None:
         payload["candidates"] = candidates
+    if skin_only_meta is not None:
+        payload["skin_only_meta"] = skin_only_meta
+    if postprocess_meta is not None:
+        payload["postprocess_meta"] = postprocess_meta
     return payload
 
 
@@ -485,11 +744,32 @@ def build_rig_manifest(
 class BpyServerManager:
     """Context manager managing `SkinTokens/bpy_server.py` lifecycle with guaranteed process-group cleanup."""
 
-    def __init__(self, repo_dir: Path, *, port: int = 59876, startup_timeout_s: float = 45.0) -> None:
+    def __init__(
+        self,
+        repo_dir: Path,
+        *,
+        port: int = 59876,
+        startup_timeout_s: float = 45.0,
+        prefer_flash: bool = True,
+    ) -> None:
         self.repo_dir = Path(repo_dir)
         self.port = int(port)
         self.startup_timeout_s = float(startup_timeout_s)
+        self.prefer_flash = bool(prefer_flash)
         self.proc: subprocess.Popen[bytes] | None = None
+
+    def build_launch_cmd(self) -> list[str]:
+        """Launch `src.server.bpy_server.run()` with `sdpa_shim` installed before SkinTokens imports."""
+        boot_code = (
+            f"import sys; "
+            f"sys.path.insert(0, {str(SCRIPT_DIR)!r}); "
+            f"sys.path.insert(0, {str(self.repo_dir)!r}); "
+            f"import sdpa_shim; "
+            f"sdpa_shim.ensure_attention_backend(prefer_flash={self.prefer_flash!r}); "
+            f"from src.server.bpy_server import run; "
+            f"run()"
+        )
+        return [sys.executable, "-c", boot_code]
 
     def __enter__(self) -> "BpyServerManager":
         import requests
@@ -499,7 +779,7 @@ class BpyServerManager:
             raise FileNotFoundError(f"SkinTokens bpy_server.py not found: {script}")
 
         popen_kwargs: dict[str, Any] = {
-            "args": [sys.executable, str(script)],
+            "args": self.build_launch_cmd(),
             "cwd": str(self.repo_dir),
             "stdout": subprocess.DEVNULL,
             "stderr": subprocess.PIPE,
@@ -813,7 +1093,9 @@ def cmd_run(args: argparse.Namespace) -> dict[str, Any]:
 
         # Load data & run inference under guaranteed BpyServerManager cleanup
         preserved_export_queue: list[tuple[Any, Path, Path | None]] = []
-        with BpyServerManager(repo_dir) as _srv:
+        primary_skin_only_meta: dict[str, Any] | None = None
+        primary_postprocess_meta: dict[str, Any] | None = None
+        with BpyServerManager(repo_dir, prefer_flash=not args.no_flash_attn) as _srv:
             original_asset = None
             if args.mode == "skin_only":
                 original_asset = _load_original_asset_via_bpy_server(input_path)
@@ -867,30 +1149,35 @@ def cmd_run(args: argparse.Namespace) -> dict[str, Any]:
                 if asset is None:
                     raise RuntimeError(f"TokenRig returned no asset for seed={cur_seed}")
 
+                cur_skin_meta: dict[str, Any] | None = None
                 if args.mode == "skin_only":
                     model_input_asset = batch["model_input"][0].asset
-                    asset, _skin_meta = align_predicted_skin_to_original_skeleton(
+                    asset, cur_skin_meta = align_predicted_skin_to_original_skeleton(
                         original_asset,
                         asset,
                         model_input_asset=model_input_asset,
-                        max_influences=args.max_influences,
+                        max_influences=0 if args.voxel_postprocess else args.max_influences,
                     )
+                    if idx == 0:
+                        primary_skin_only_meta = cur_skin_meta
                 else:
                     # Patch #1: backfill joint_names from detokenize_output
                     apply_joint_names_patch(asset, pred_res.detokenize_output)
 
+                cur_post_meta: dict[str, Any] = {"voxel_postprocess": bool(args.voxel_postprocess)}
                 if args.voxel_postprocess:
-                    voxel = asset.voxel(resolution=196)
-                    asset.skin *= voxel_skin(
-                        grid=0,
-                        grid_coords=voxel.coords,
-                        joints=asset.joints,
-                        vertices=asset.vertices,
-                        faces=asset.faces,
-                        mode="square",
-                        voxel_size=voxel.voxel_size,
+                    cur_post_meta.update(
+                        apply_welded_voxel_postprocess(
+                            asset,
+                            voxel_skin,
+                            resolution=196,
+                        )
                     )
-                    asset.normalize_skin()
+
+                asset.skin, synced_groups = sync_coincident_vertex_weights(asset.vertices, asset.skin)
+                cur_post_meta["synced_coincident_groups"] = synced_groups
+                if idx == 0:
+                    primary_postprocess_meta = cur_post_meta
 
                 asset.skin = limit_and_normalize_skin(asset.skin, max_influences=args.max_influences)
 
@@ -994,6 +1281,8 @@ def cmd_run(args: argparse.Namespace) -> dict[str, Any]:
             peak_vram_mib=peak_vram_mib,
             warnings=warnings,
             candidates=candidates_out if len(seeds) > 1 else None,
+            skin_only_meta=primary_skin_only_meta,
+            postprocess_meta=primary_postprocess_meta,
         )
         manifest_path = out_dir / f"{args.prefix}_rig_manifest.json"
         manifest["manifest_remote"] = str(manifest_path).lstrip("/")

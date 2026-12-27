@@ -15,6 +15,7 @@ Python/PyTorch/CUDA ABI, this module:
 from __future__ import annotations
 
 import importlib
+import importlib.machinery
 import importlib.util
 import sys
 import types
@@ -182,17 +183,22 @@ def install_sdpa_shim(*, force: bool = False) -> dict[str, Any]:
     registered: list[str] = []
 
     fa3_mod = types.ModuleType("flash_attn_interface")
+    fa3_mod.__spec__ = importlib.machinery.ModuleSpec("flash_attn_interface", loader=None, is_package=False)
     setattr(fa3_mod, _SHIM_ATTR, True)
     fa3_mod.flash_attn_func = sdpa_flash_attn_func  # type: ignore[attr-defined]
     sys.modules["flash_attn_interface"] = fa3_mod
     registered.append("flash_attn_interface")
 
     fa2_pkg = types.ModuleType("flash_attn")
+    fa2_pkg.__spec__ = importlib.machinery.ModuleSpec("flash_attn", loader=None, is_package=True)
     setattr(fa2_pkg, _SHIM_ATTR, True)
     fa2_pkg.__path__ = []  # type: ignore[attr-defined]
     fa2_pkg.flash_attn_func = sdpa_flash_attn2_func  # type: ignore[attr-defined]
 
     fa2_iface = types.ModuleType("flash_attn.flash_attn_interface")
+    fa2_iface.__spec__ = importlib.machinery.ModuleSpec(
+        "flash_attn.flash_attn_interface", loader=None, is_package=False
+    )
     setattr(fa2_iface, _SHIM_ATTR, True)
     fa2_iface.flash_attn_func = sdpa_flash_attn2_func  # type: ignore[attr-defined]
     fa2_pkg.flash_attn_interface = fa2_iface  # type: ignore[attr-defined]

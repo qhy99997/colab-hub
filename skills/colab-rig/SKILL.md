@@ -11,15 +11,19 @@ Cloud AI auto-rigging and neural skinning powered by **SkinTokens (`TokenRig`)**
 
 - **Three-way single-L4 co-hosting**: The `rig` pool targets an L4 GPU (`idle_ttl_sec=900`) and automatically shares the warm L4 runtime with `comfy3d` and `sfx` when `max_concurrent_gpus == 1`.
 - **VRAM handoff without dropping caches**: Before executing rigging on a shared L4, `colab-hub` calls ComfyUI `POST /free` to flush VRAM while keeping downloaded 3D weights intact on NVMe disk.
-- **Isolated Python 3.11 venv**: Runs strictly inside `/content/colab-rig/.venv` (created via `uv venv --python 3.11`) so `bpy>=4.2`, `transformers>=4.57`, and `diffusers>=0.35` never conflict with ComfyUI or `colab-sfx`.
-- **Zero source compilation**: Never installs `spconv`, `torch_scatter`, `torch_cluster`, or `pyrender`. Attempts prebuilt `flash-attn` wheels (`--only-binary=flash-attn`) and falls back automatically to the built-in PyTorch SDPA shim (`sdpa_shim.py`) when no matching wheel exists.
+- **Isolated Python 3.11 venv**: Runs strictly inside `/content/colab-rig/.venv` (created via `uv venv --python 3.11`) with pinned compatible versions (`transformers>=4.57.0,<5.0.0`, `diffusers>=0.35.0,<0.37.0`) so `bpy>=4.2` and TokenRig dependencies never conflict with ComfyUI or `colab-sfx`.
+- **Zero source compilation & verified L4 footprint**: Never installs `spconv`, `torch_scatter`, `torch_cluster`, or `pyrender`. Attempts prebuilt `flash-attn` wheels (`--only-binary=flash-attn`) and falls back automatically to the built-in PyTorch SDPA shim (`sdpa_shim.py`, also preloaded inside `bpy_server`). Verified single-mesh L4 inference takes **58–73 s** at **2.4–2.6 GB** peak VRAM.
+- **Seam-welded voxel post-processing**: `rig_job_runner.py` welds coincident UV/normal-split seam vertices prior to scale-invariant `[-1, 1]` world-space `voxel_skin` post-processing and synchronizes coincident seam weights before top-K normalization, preventing UV-island tearing on glTF meshes.
 
 ---
 
-## Asset-Class Recommended Parameters
+## Asset-Class Recommended Parameters & Routing
 
-### 1. Bare / Minimal-Clothing Humanoid Base Body (Hybrid Exact-53-Bone Skinning)
-When the character already has an exact 53-bone MPFB / Godot humanoid armature (for example from local `blender-equip-fitter direct-rig`) and needs AI neural skinning without disturbing joint coordinates:
+The public `grpo_1400.ckpt` checkpoint defines `cls_token_id = {"rignet": 0, "vroid": 1, "articulation": 2}`. Empirical evaluation on humanoid and creature assets shows that `"articulation"` (also selected by `"auto"`) produces far more reliable full skeletons (including 52-bone humanoids with 30 finger bones) than `"vroid"`, which can collapse limbs in `mode="full"`. Use `"auto"` or `"articulation"` as the default across all asset classes.
+
+### 1. Bare / Minimal-Clothing Humanoid Base Body (Morphology A Modular Base)
+- **Primary path**: Local `blender-equip-fitter direct-rig` (zero GPU cost, zero stray weight islands, exact 53-bone `mpfb_game_engine` rig with 5-finger wrist swap).
+- **Neural skinning refinement (`mode="skin_only"`)**: When a locally rigged 53-bone base body still exhibits elevated cross-joint weight leaks or axillary drag in `rig-audit`, run cloud `mode="skin_only"` to transfer AI neural skinning onto the exact original skeleton without altering bone coordinates or losing PBR textures:
 ```json
 {
   "input_path": "C:\\path\\to\\hero_53bones.glb",
@@ -32,26 +36,27 @@ When the character already has an exact 53-bone MPFB / Godot humanoid armature (
   "max_influences": 4
 }
 ```
-`mode="skin_only"` preserves 100% of the input skeleton (`joint_names`, `parents`, `lengths`, `matrix_local`, `matrix_basis`) without 256-level quantization drift and transfers only top-4 normalized predicted weights.
+`mode="skin_only"` preserves 100% of the input skeleton (`joint_names`, `parents`, `lengths`, `matrix_local`, `matrix_basis`), aligns predicted joint subsets (such as 52 active bones into a 53-bone rig with a non-deforming `Root`) cleanly, welds UV seams during voxel post-processing, and outputs top-4 normalized weights.
 
-### 2. Clothed Character / Multi-Layer Outfit / Skirt / Cape
-For unrigged humanoid characters with outfits or layered accessories:
+### 2. Clothed Humanoid / Multi-Layer Outfit / Skirt / Cape
+For unrigged humanoid characters with coats, robes, skirts, capes, or non-standard proportions:
 ```json
 {
   "input_path": "C:\\path\\to\\clothed_character.glb",
   "out_dir": "C:\\path\\to\\rig_out",
   "prefix": "clothed_hero",
   "mode": "full",
-  "skeleton_cls": "vroid",
+  "skeleton_cls": "articulation",
   "preserve_textures": true,
   "voxel_postprocess": true,
-  "max_influences": 4
+  "max_influences": 4,
+  "seeds": [101, 202]
 }
 ```
-If the active checkpoint does not list `"vroid"` in `cls_token_id`, `rig_job_runner.py` logs a warning in `<prefix>_rig_manifest.json` and falls back to `"articulation"`, which local `rig-normalize` can still remap topologically.
+Pass the resulting rigged GLB to local `blender-equip-fitter rig-normalize --target-profile mpfb_game_engine` to remap core humanoid bones while preserving predicted secondary cloth/accessory chains.
 
 ### 3. Non-Humanoid Creature / Quadruped / Monster
-For arbitrary non-humanoid anatomy:
+For quadrupeds, multi-limbed creatures, and arbitrary non-humanoid anatomy:
 ```json
 {
   "input_path": "C:\\path\\to\\quadruped_monster.glb",
@@ -65,6 +70,7 @@ For arbitrary non-humanoid anatomy:
   "seeds": [42, 101]
 }
 ```
+Pass the output to local `blender-equip-fitter rig-normalize --target-profile keep` to normalize ground contact and top-4 weights while preserving the full predicted creature hierarchy.
 
 ---
 

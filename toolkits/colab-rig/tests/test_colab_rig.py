@@ -228,7 +228,11 @@ def test_sdpa_shim_module_registration_and_transformers_fallback(monkeypatch):
         assert info["shimmed"] is True
         assert info["transformers_attn_implementation"] == "sdpa"
 
-        # Verify both upstream import paths work and follow expected return signatures
+        # Verify both upstream import paths work, expose valid ModuleSpec (for diffusers/transformers find_spec),
+        # and follow expected return signatures
+        assert importlib.util.find_spec("flash_attn") is not None
+        assert importlib.util.find_spec("flash_attn_interface") is not None
+        assert importlib.util.find_spec("flash_attn.flash_attn_interface") is not None
         fa3 = importlib.import_module("flash_attn_interface")
         fa2 = importlib.import_module("flash_attn.flash_attn_interface")
         t = _FakeTensor(np.ones((1, 3, 2, 4)))
@@ -618,3 +622,174 @@ def test_rig_runner_cli_parsing():
     assert run_args.voxel_postprocess is False
     assert run_args.export_fbx is True
     assert rig_job_runner.parse_seeds(run_args.seed, run_args.seeds) == [42, 101, 202]
+
+
+# ---------------------------------------------------------------------------
+# 5. Live-L4 hardening regression tests: subset skin_only, seam weld & voxel_pc,
+#    bpy_server sdpa_shim bootstrap, and version caps
+# ---------------------------------------------------------------------------
+
+def test_bootstrap_pins_compatible_transformers_and_diffusers_caps():
+    reqs = " ".join(bootstrap_rig.CORE_REQUIREMENTS)
+    assert "transformers>=4.57.0,<5.0.0" in reqs
+    assert "diffusers>=0.35.0,<0.37.0" in reqs
+
+
+def test_bpy_server_launch_cmd_installs_sdpa_shim_before_import(tmp_path):
+    mgr = rig_job_runner.BpyServerManager(tmp_path, prefer_flash=False)
+    cmd = mgr.build_launch_cmd()
+    assert cmd[0] == sys.executable and cmd[1] == "-c"
+    code = cmd[2]
+    assert "sdpa_shim.ensure_attention_backend(prefer_flash=False)" in code
+    assert code.index("sdpa_shim.ensure_attention_backend") < code.index("from src.server.bpy_server import run")
+
+
+def test_skin_only_subset_and_spatial_fallback_alignment():
+    # Original 4-bone rig includes non-deform Root at origin + 3 body bones
+    exact_ml = np.broadcast_to(np.eye(4, dtype=np.float32), (4, 4, 4)).copy()
+    exact_ml[0, :3, 3] = [0.0, 0.0, 0.0]   # Root
+    exact_ml[1, :3, 3] = [0.0, 0.0, 0.9]   # pelvis
+    exact_ml[2, :3, 3] = [0.0, 0.0, 1.3]   # spine_01
+    exact_ml[3, :3, 3] = [0.0, 0.0, 1.65]  # head
+
+    original = _FakeAsset(
+        vertices=np.array([[0, 0, 0.85], [0, 0, 1.25], [0, 0, 1.60]], dtype=np.float32),
+        faces=np.array([[0, 1, 2]], dtype=np.int32),
+        parents=np.array([-1, 0, 1, 2], dtype=np.int32),
+        joint_names=["Root", "pelvis", "spine_01", "head"],
+        lengths=np.array([0.1, 0.2, 0.2, 0.2], dtype=np.float32),
+        matrix_world=np.eye(4, dtype=np.float32),
+        matrix_local=exact_ml,
+        matrix_basis=None,
+        armature_name="Hero53",
+        skin=np.zeros((3, 4), dtype=np.float32),
+    )
+
+    # Case A: model_input_asset trimmed Root -> 3 joints named ["pelvis", "spine_01", "head"]
+    model_input = original.copy()
+    model_input.joint_names = ["pelvis", "spine_01", "head"]
+    pred_skin = np.array([[0.9, 0.1, 0.0], [0.1, 0.8, 0.1], [0.0, 0.1, 0.9]], dtype=np.float32)
+    predicted = _FakeAsset(
+        vertices=original.vertices.copy(),
+        faces=original.faces.copy(),
+        parents=np.array([-1, 0, 1], dtype=np.int32),
+        joint_names=None,
+        lengths=None,
+        matrix_world=None,
+        matrix_local=exact_ml[1:].copy(),
+        matrix_basis=None,
+        armature_name=None,
+        skin=pred_skin,
+    )
+    preserved, meta = rig_job_runner.align_predicted_skin_to_original_skeleton(
+        original, predicted, model_input_asset=model_input, max_influences=4
+    )
+    assert meta["column_mapping"] == "name_subset"
+    assert meta["unmatched_original_bones"] == ["Root"]
+    assert preserved.skin.shape == (3, 4)
+    np.testing.assert_allclose(preserved.skin[:, 0], 0.0, atol=1e-6)  # Root stays zero
+    assert preserved.skin[0, 1] == pytest.approx(0.9, abs=1e-5)
+    assert preserved.skin[2, 3] == pytest.approx(0.9, abs=1e-5)
+
+    # Case B: spatial_nearest fallback when model_input_asset has no joint_names
+    predicted.joints = exact_ml[1:, :3, 3].copy()  # type: ignore[attr-defined]
+    original.joints = exact_ml[:, :3, 3].copy()    # type: ignore[attr-defined]
+    preserved_sp, meta_sp = rig_job_runner.align_predicted_skin_to_original_skeleton(
+        original, predicted, model_input_asset=None, max_influences=4
+    )
+    assert meta_sp["column_mapping"] == "spatial_nearest"
+    assert preserved_sp.skin.shape == (3, 4)
+    np.testing.assert_allclose(preserved_sp.skin.sum(axis=1), np.ones(3), atol=1e-5)
+
+
+def test_weld_and_welded_voxel_postprocess_eliminates_uv_seam_tearing_and_is_scale_invariant():
+    # Two adjacent triangles split along a UV seam: v1 & v3 coincide at (1,0,0), v2 & v4 coincide at (1,1,0)
+    verts = np.array(
+        [
+            [0.0, 0.0, 0.0],  # 0
+            [1.0, 0.0, 0.0],  # 1 (seam A)
+            [1.0, 1.0, 0.0],  # 2 (seam B)
+            [1.0, 0.0, 0.0],  # 3 (exact duplicate of 1, dist==0.0)
+            [1.0, 1.0, 0.0],  # 4 (exact duplicate of 2, dist==0.0)
+            [2.0, 0.5, 0.0],  # 5
+        ],
+        dtype=np.float32,
+    )
+    faces = np.array([[0, 1, 2], [3, 5, 4]], dtype=np.int32)
+    joints = np.array([[0.2, 0.5, 0.0], [1.8, 0.5, 0.0]], dtype=np.float32)
+
+    w_verts, w_faces, inv, n_groups = rig_job_runner.weld_coincident_vertices(verts, faces)
+    assert n_groups == 2
+    assert len(w_verts) == 4
+    assert inv[1] == inv[3] and inv[2] == inv[4]
+    assert w_faces is not None and len(w_faces) == 2
+    # Both welded triangles now share the seam edge (inv[1], inv[2])!
+    assert set(w_faces[0]).intersection(set(w_faces[1])) == {int(inv[1]), int(inv[2])}
+
+    # Sync weights across coincident seam vertices
+    divergent = np.array(
+        [
+            [1.0, 0.0],
+            [0.9, 0.1],  # seam A left
+            [0.8, 0.2],  # seam B left
+            [0.1, 0.9],  # seam A right (divergent!)
+            [0.2, 0.8],  # seam B right (divergent!)
+            [0.0, 1.0],
+        ],
+        dtype=np.float32,
+    )
+    synced, synced_groups = rig_job_runner.sync_coincident_vertex_weights(verts, divergent)
+    assert synced_groups == 2
+    np.testing.assert_allclose(synced[1], synced[3], atol=1e-6)
+    np.testing.assert_allclose(synced[2], synced[4], atol=1e-6)
+    np.testing.assert_allclose(synced[1], [0.5, 0.5], atol=1e-6)
+
+    # Welded voxel postprocess: verify normalized [-1, 1] grid_coords, identical seam outputs, and 100x scale invariance
+    captured: list[dict[str, Any]] = []
+
+    def _fake_voxel_builder(norm_v, w_f, resolution=196):
+        return norm_v.copy(), 2.0 / resolution
+
+    def _fake_voxel_skin(grid, grid_coords, joints, vertices, faces, mode, voxel_size):
+        captured.append({"grid_coords": grid_coords.copy(), "vertices": vertices.copy(), "joints": joints.copy()})
+        # Smooth inverse-distance weight on welded vertices (in normalized [-1, 1] space)
+        d = np.linalg.norm(vertices[:, None, :] - joints[None, :, :], axis=2)
+        w = 1.0 / np.maximum(0.5 * d + 0.5 * d**2, 1e-4) ** 2
+        return w / w.sum(axis=1, keepdims=True)
+
+    raw_skin = np.full((6, 2), 0.5, dtype=np.float32)
+
+    a1 = _FakeAsset(
+        vertices=verts.copy(),
+        faces=faces.copy(),
+        parents=np.array([-1, 0], dtype=np.int32),
+        joint_names=["b0", "b1"],
+        lengths=None,
+        matrix_world=None,
+        matrix_local=None,
+        matrix_basis=None,
+        armature_name=None,
+        skin=raw_skin.copy(),
+    )
+    a1.joints = joints.copy()  # type: ignore[attr-defined]
+    meta1 = rig_job_runner.apply_welded_voxel_postprocess(
+        a1, _fake_voxel_skin, resolution=64, voxel_builder=_fake_voxel_builder
+    )
+    assert meta1["applied"] is True
+    assert meta1["welded_verts"] == 4
+    assert meta1["welded_seam_groups"] == 2
+    # Grid coords passed to voxel_skin MUST lie in [-1, 1] (not integer voxel indices!)
+    assert float(np.max(np.abs(captured[0]["grid_coords"]))) <= 1.0001
+    # Coincident seam vertices receive bit-for-bit identical weights
+    np.testing.assert_array_equal(a1.skin[1], a1.skin[3])
+    np.testing.assert_array_equal(a1.skin[2], a1.skin[4])
+
+    # 100x scaled asset produces identical post-processed skin weights (scale invariance!)
+    a2 = a1.copy()
+    a2.vertices = verts * 100.0 + np.array([50.0, -30.0, 10.0], dtype=np.float32)
+    a2.skin = raw_skin.copy()
+    a2.joints = joints * 100.0 + np.array([50.0, -30.0, 10.0], dtype=np.float32)  # type: ignore[attr-defined]
+    rig_job_runner.apply_welded_voxel_postprocess(
+        a2, _fake_voxel_skin, resolution=64, voxel_builder=_fake_voxel_builder
+    )
+    np.testing.assert_allclose(a1.skin, a2.skin, atol=1e-5)
