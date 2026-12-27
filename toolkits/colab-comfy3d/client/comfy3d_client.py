@@ -19,7 +19,9 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import http.client
 import json
+import ssl
 import sys
 import tempfile
 import time
@@ -27,7 +29,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, TypeVar
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 COLAB_DIR = ROOT_DIR / "colab"
@@ -40,6 +42,9 @@ import workflow_composer as wc  # noqa: E402
 
 CHUNK_THRESHOLD_BYTES = 25 * 1024 * 1024  # 25 MB
 CHUNK_SIZE_BYTES = 20 * 1024 * 1024       # 20 MB (well below 45 MB proxy JSON/base64 limit)
+DOWNLOAD_CHUNK_BYTES = 8 * 1024 * 1024    # 8 MB (safely below Colab proxy ~12-15 MB stream cutoff)
+TRANSIENT_HTTP_CODES = (429, 502, 503, 504)
+_T = TypeVar("_T")
 
 SLOT_QA_RUBRICS: dict[str, str] = {
     "character": (
@@ -202,15 +207,170 @@ def colab_upload(
     }
 
 
-def colab_download(colab_url: str, token: str, remote_path: str, local_path: Path) -> int:
+def _is_retryable_download_error(exc: BaseException) -> bool:
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in TRANSIENT_HTTP_CODES
+    if isinstance(exc, (TimeoutError, http.client.IncompleteRead, http.client.RemoteDisconnected, ConnectionError)):
+        return True
+    if isinstance(exc, urllib.error.URLError):
+        return not isinstance(exc.reason, ssl.SSLCertVerificationError)
+    return False
+
+
+def _retry_download_call(
+    fn: Callable[[], _T],
+    *,
+    retries: int = 3,
+    base_delay_s: float = 1.0,
+    max_delay_s: float = 8.0,
+) -> _T:
+    attempt = 0
+    while True:
+        try:
+            return fn()
+        except Exception as exc:
+            if attempt >= retries or not _is_retryable_download_error(exc):
+                raise
+            delay = min(max_delay_s, base_delay_s * (2 ** attempt))
+            attempt += 1
+            time.sleep(delay)
+
+
+def _parse_content_range(header_val: str | None) -> tuple[int, int, int] | None:
+    if not header_val:
+        return None
+    s = header_val.strip()
+    if not s.lower().startswith("bytes "):
+        return None
+    rest = s[6:].strip()
+    if "/" not in rest:
+        return None
+    range_part, total_part = rest.split("/", 1)
+    if total_part.strip() == "*" or "-" not in range_part:
+        return None
+    start_s, end_s = range_part.split("-", 1)
+    try:
+        start = int(start_s.strip())
+        end = int(end_s.strip())
+        total = int(total_part.strip())
+    except ValueError:
+        return None
+    if start < 0 or end < start or total <= 0 or end >= total:
+        return None
+    return start, end, total
+
+
+def _fetch_download_chunk(
+    url: str,
+    token: str,
+    *,
+    timeout: int,
+    range_header: str | None = None,
+) -> tuple[int, bytes, str | None]:
+    headers = {"X-Colab-Runtime-Proxy-Token": token}
+    if range_header:
+        headers["Range"] = range_header
+
+    def _do_req() -> tuple[int, bytes, str | None]:
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status = int(getattr(resp, "status", 200))
+            hdrs = getattr(resp, "headers", None)
+            content_range = hdrs.get("Content-Range") if hdrs else None
+            content_len_raw = hdrs.get("Content-Length") if hdrs else None
+            data = resp.read()
+            if status == 206:
+                parsed = _parse_content_range(content_range)
+                if parsed is not None:
+                    expected = parsed[1] - parsed[0] + 1
+                    if len(data) != expected:
+                        raise http.client.IncompleteRead(data, expected - len(data))
+            elif content_len_raw is not None:
+                try:
+                    expected = int(content_len_raw)
+                except ValueError:
+                    expected = -1
+                if expected >= 0 and len(data) != expected:
+                    raise http.client.IncompleteRead(data, expected - len(data))
+            return status, data, content_range
+
+    return _retry_download_call(_do_req)
+
+
+def colab_download(
+    colab_url: str,
+    token: str,
+    remote_path: str,
+    local_path: Path,
+    *,
+    timeout: int = 180,
+    chunk_size: int = DOWNLOAD_CHUNK_BYTES,
+) -> int:
+    """Download a remote file using 8 MB HTTP Range chunks with per-chunk retry and atomic `.downloading` rename."""
     remote = remote_path.lstrip("/")
-    url = f"{colab_url.rstrip('/')}/files/{remote}"
-    req = urllib.request.Request(url, headers={"X-Colab-Runtime-Proxy-Token": token})
-    local_path.parent.mkdir(parents=True, exist_ok=True)
-    with urllib.request.urlopen(req, timeout=180) as r:
-        data = r.read()
-    local_path.write_bytes(data)
-    return len(data)
+    url = f"{colab_url.rstrip('/')}/files/{urllib.parse.quote(remote, safe='/')}"
+    lp = Path(local_path)
+    lp.parent.mkdir(parents=True, exist_ok=True)
+    csize = max(1, int(chunk_size))
+    tmp_path = lp.with_name(f"{lp.name}.downloading")
+
+    try:
+        try:
+            status, first_data, first_cr = _fetch_download_chunk(
+                url, token, timeout=timeout, range_header=f"bytes=0-{csize - 1}"
+            )
+        except urllib.error.HTTPError as exc:
+            cr = (exc.headers.get("Content-Range") or "").strip().lower() if exc.headers else ""
+            if exc.code == 416 and cr == "bytes */0":
+                tmp_path.write_bytes(b"")
+                tmp_path.replace(lp)
+                return 0
+            if exc.code == 416:
+                status, first_data, first_cr = _fetch_download_chunk(url, token, timeout=timeout, range_header=None)
+            else:
+                raise
+
+        if status == 206:
+            parsed = _parse_content_range(first_cr)
+            if parsed is None:
+                raise RuntimeError(f"Server returned HTTP 206 without valid Content-Range for {remote}: {first_cr!r}")
+            start, end, total = parsed
+            if start != 0 or len(first_data) != (end - start + 1):
+                raise RuntimeError(f"Invalid initial chunk response for {remote}: {first_cr!r}")
+
+            written = 0
+            with open(tmp_path, "wb") as out_f:
+                out_f.write(first_data)
+                written += len(first_data)
+                offset = end + 1
+                while offset < total:
+                    req_end = min(offset + csize - 1, total - 1)
+                    c_status, c_data, c_cr = _fetch_download_chunk(
+                        url, token, timeout=timeout, range_header=f"bytes={offset}-{req_end}"
+                    )
+                    if c_status != 206:
+                        raise RuntimeError(f"Expected HTTP 206 for range {offset}-{req_end} of {remote}, got {c_status}")
+                    c_parsed = _parse_content_range(c_cr)
+                    if c_parsed is None or c_parsed[0] != offset or c_parsed[2] != total:
+                        raise RuntimeError(f"Content-Range mismatch for {remote}: {c_cr!r}")
+                    expected_len = c_parsed[1] - c_parsed[0] + 1
+                    if len(c_data) != expected_len:
+                        raise RuntimeError(f"Chunk byte count mismatch for {remote}: got {len(c_data)}, expected {expected_len}")
+                    out_f.write(c_data)
+                    written += len(c_data)
+                    offset = c_parsed[1] + 1
+
+            if written != total:
+                raise RuntimeError(f"Total byte count mismatch for {remote}: wrote {written}, expected {total}")
+            tmp_path.replace(lp)
+            return written
+
+        tmp_path.write_bytes(first_data)
+        tmp_path.replace(lp)
+        return len(first_data)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def cmd_sync_runtime(colab_url: str, token: str, remote_root: str = "content/colab-comfy3d") -> dict[str, Any]:

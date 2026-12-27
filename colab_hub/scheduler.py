@@ -1541,17 +1541,35 @@ class HubManager:
                 logger.warning("Failed to parse comfy3d doctor output: %s", exc)
                 need_bootstrap = True
 
-        if need_bootstrap:
+        ui_tunnel = bool(p.get("ui_tunnel", False))
+        ui_tunnel_url: str | None = None
+        if need_bootstrap or ui_tunnel:
             packs_arg = ",".join(missing_packs) if missing_packs else (
                 str(p["bootstrap_packs"]) if p.get("bootstrap_packs") else "core"
             )
-            job.progress_msg = f"Bootstrapping ComfyUI 3D (packs={packs_arg})..."
+            job.progress_msg = (
+                f"Opening ComfyUI UI tunnel / bootstrapping (packs={packs_arg})..."
+                if ui_tunnel
+                else f"Bootstrapping ComfyUI 3D (packs={packs_arg})..."
+            )
             self._persist_snapshot()
+            boot_cmd = [
+                "python3",
+                "/content/colab-comfy3d/colab/bootstrap_comfy3d.py",
+                "--packs",
+                packs_arg,
+                "--port",
+                "8188",
+            ]
+            if self.config.comfy3d_pin_verified:
+                boot_cmd.append("--pin-verified")
+            if ui_tunnel:
+                boot_cmd.append("--ui-tunnel")
             boot_st = self._run_detached_command(
                 ps,
                 job,
                 sub_tag="bootstrap",
-                cmd=["python3", "/content/colab-comfy3d/colab/bootstrap_comfy3d.py", "--packs", packs_arg, "--port", "8188"],
+                cmd=boot_cmd,
             )
             if boot_st.get("state") != "succeeded":
                 out_tail, err_tail = self._safe_get_logs(ps, job, tail_bytes=4096)
@@ -1561,6 +1579,14 @@ class HubManager:
                 job.result = {"stdout_tail": out_tail, "stderr_tail": err_tail}
                 job.finished_at = time.time()
                 return
+            if ui_tunnel:
+                boot_out, _ = self._safe_get_logs(ps, job, tail_bytes=4096)
+                try:
+                    boot_json = transport.extract_json_object(boot_out)
+                    if boot_json.get("ui_tunnel_url"):
+                        ui_tunnel_url = str(boot_json["ui_tunnel_url"])
+                except Exception:
+                    pass
 
         if job.cancel_requested:
             job.state = "cancelled"
@@ -1568,24 +1594,32 @@ class HubManager:
             job.finished_at = time.time()
             return
 
-        # 3) Upload isolated inputs & compose runner command
+        is_batch = comfy3d_adapter.is_batch_request(p)
+
+        # 3) Upload isolated inputs & compose runner command (single or batch)
         job.progress_msg = "Uploading inputs to ComfyUI..."
         self._persist_snapshot()
-        cmd, remote_manifest, reassemble_paths = self._with_token_retry(
-            ps,
-            lambda rt: comfy3d_adapter.prepare_and_upload_inputs(rt.url, rt.token, comfy3d_root, job.job_id, p),
-        )
+        if is_batch:
+            cmd, remote_manifest, reassemble_paths = self._with_token_retry(
+                ps,
+                lambda rt: comfy3d_adapter.prepare_and_upload_batch(rt.url, rt.token, comfy3d_root, job.job_id, p),
+            )
+        else:
+            cmd, remote_manifest, reassemble_paths = self._with_token_retry(
+                ps,
+                lambda rt: comfy3d_adapter.prepare_and_upload_inputs(rt.url, rt.token, comfy3d_root, job.job_id, p),
+            )
         # Re-ensure scripts synced in case upload triggered failover
         self._ensure_synced(ps, "comfy3d", digest, _sync_comfy)
 
         # 4) Execute detached ComfyUI 3D job (unlimited duration)
         job.state = "running"
-        job.progress_msg = "Running ComfyUI 3D pipeline on L4..."
+        job.progress_msg = "Running ComfyUI 3D batch sampling on L4..." if is_batch else "Running ComfyUI 3D pipeline on L4..."
         self._persist_snapshot()
         run_st = self._run_detached_command(
             ps,
             job,
-            sub_tag="run",
+            sub_tag="batch" if is_batch else "run",
             cmd=cmd,
             reassemble_paths=reassemble_paths,
             result_file=f"/{remote_manifest}",
@@ -1608,30 +1642,67 @@ class HubManager:
             job.result = {"stdout_tail": stdout_tail, "stderr_tail": stderr_tail}
             return
 
-        # 5) Auto-download manifest, GLBs, maps & QA sheet
+        # 5) Auto-download manifest, GLBs, maps & QA/compare sheets
         job.state = "downloading"
-        job.progress_msg = "Downloading GLB, QA sheet, and manifest..."
-        self._persist_snapshot()
-        dl = self._with_token_retry(
-            ps,
-            lambda r: comfy3d_adapter.download_manifest_outputs(
-                r.url,
-                r.token,
-                remote_manifest,
-                Path(str(p["out_dir"])),
-                include_all_glbs=bool(p.get("all_glbs", False)),
-            ),
-            allow_assign=False,
-            expected_endpoint=job.runtime_endpoint,
+        job.progress_msg = (
+            "Downloading batch compare sheet, manifests, and candidate GLBs..."
+            if is_batch
+            else "Downloading GLB, QA sheet, and manifest..."
         )
-        job.state = "succeeded"
-        job.progress_msg = "Completed"
-        job.finished_at = time.time()
-        job.result = {
-            **dl,
-            "remote_manifest": remote_manifest,
-            "required_packs": required_packs,
-        }
+        self._persist_snapshot()
+        if is_batch:
+            dl = self._with_token_retry(
+                ps,
+                lambda r: comfy3d_adapter.download_batch_outputs(
+                    r.url,
+                    r.token,
+                    remote_manifest,
+                    Path(str(p["out_dir"])),
+                    include_all_glbs=bool(p.get("all_glbs", False)),
+                ),
+                allow_assign=False,
+                expected_endpoint=job.runtime_endpoint,
+            )
+            job.finished_at = time.time()
+            if dl.get("succeeded", 0) == 0 and dl.get("total", 0) > 0:
+                job.state = "failed"
+                job.error = "All batch candidates failed."
+                job.progress_msg = "All batch candidates failed"
+            else:
+                job.state = "succeeded"
+                job.progress_msg = f"Completed ({dl.get('succeeded', 0)}/{dl.get('total', 0)} succeeded)"
+            res_dict: dict[str, Any] = {
+                **dl,
+                "remote_batch_manifest": remote_manifest,
+                "required_packs": required_packs,
+            }
+            if ui_tunnel_url:
+                res_dict["ui_tunnel_url"] = ui_tunnel_url
+            job.result = res_dict
+        else:
+            dl = self._with_token_retry(
+                ps,
+                lambda r: comfy3d_adapter.download_manifest_outputs(
+                    r.url,
+                    r.token,
+                    remote_manifest,
+                    Path(str(p["out_dir"])),
+                    include_all_glbs=bool(p.get("all_glbs", False)),
+                ),
+                allow_assign=False,
+                expected_endpoint=job.runtime_endpoint,
+            )
+            job.state = "succeeded"
+            job.progress_msg = "Completed"
+            job.finished_at = time.time()
+            res_dict = {
+                **dl,
+                "remote_manifest": remote_manifest,
+                "required_packs": required_packs,
+            }
+            if ui_tunnel_url:
+                res_dict["ui_tunnel_url"] = ui_tunnel_url
+            job.result = res_dict
         self._best_effort_prune_remote(ps, completed_comfy_job_id=job.job_id)
 
     def _run_sfx_job(self, ps: PoolState, job: JobRecord) -> None:

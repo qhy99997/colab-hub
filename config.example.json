@@ -3,6 +3,7 @@
   "port": 18790,
   "max_concurrent_gpus": 1,
   "adopt_blank_external_gpus": true,
+  "comfy3d_pin_verified": true,
   "token_refresh_margin_sec": 600,
   "reaper_interval_sec": 15.0,
   "job_poll_interval_sec": 2.0,

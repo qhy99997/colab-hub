@@ -11,8 +11,9 @@ toolkits/colab-comfy3d/
 ├── README.md                          # Architecture, empirical benchmarks, CLI usage, QA & wearability spec
 ├── colab/
 │   ├── bootstrap_comfy3d.py           # Idempotent Colab installer, parallel HF model puller & headless ComfyUI launcher (+ optional --ui-tunnel)
+│   ├── image_hygiene.py               # Pure-CPU transparent PNG Alpha Hygiene & 4-view turnaround preflight inspection
 │   ├── workflow_composer.py           # Declarative workflow graph composer shared by cloud & local CLIs
-│   └── colab_job_runner.py            # Colab-side single-command executor (doctor | run | batch), 6-view QA stitcher, trimesh metrics & manifest writer
+│   └── colab_job_runner.py            # Colab-side single-command executor (doctor | run | batch), QA/compare stitcher, trimesh metrics & manifest writer
 ├── workflows/
 │   ├── trellis2_draft.json            # Fast 512^3 white-mesh prototyping (~2.5s warm)
 │   ├── trellis2_prod.json             # TRELLIS.2 1024^3 + GPU Remesh/QEM/UV + Voxel PBR/Normal/AO
@@ -62,6 +63,7 @@ All pipelines run on **ComfyUI 0.50+ native core nodes** (`Python 3.13 + PyTorch
 | `refine` | `Comfy-Org/Direct3D-v3` | ~4.8 GB | White-mesh geometry refinement (`direct3d_v3_1.1_512/1024_int8_convrot` + DINOv3-H; ideal with clay/normal maps) |
 | `refine1536` | `Comfy-Org/Direct3D-v3` | +1.6 GB | Optional 1536^3 ultra-high-res geometry stage |
 | `multiview` | `Comfy-Org/Pixal3D` | ~6.8 GB | 4-view turnaround image-to-3D (`pixal3d_multiview_int8_convrot`, reuses TRELLIS.2 VAEs) |
+| `pixal3d` | `Comfy-Org/Pixal3D` | ~6.8 GB | Single-image pixel-aligned 3D (`pixal3d_int8_convrot` + `dino_v3_L_naf_fp32`, reuses TRELLIS.2 VAEs) |
 
 ### 3.2 Three-Layer Reuse & Warm-Session Policy
 - **Layer 1 — Scripts & Workflows**: Versioned locally in `toolkits/colab-comfy3d/` and synced to any Colab VM in ~15 seconds via `sync-runtime`.

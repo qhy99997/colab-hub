@@ -171,6 +171,7 @@ class HubConfig:
     port: int = 18790
     max_concurrent_gpus: int = 1   # Colab single-GPU concurrency budget across all GPU/TPU pools (0 = unlimited)
     adopt_blank_external_gpus: bool = False  # When True, adopt user-preopened blank GPU runtimes automatically
+    comfy3d_pin_verified: bool = True  # Pin ComfyUI checkout to VERIFIED_COMFY_COMMIT on cold bootstrap
     token_refresh_margin_sec: int = 600
     reaper_interval_sec: float = 15.0
     job_poll_interval_sec: float = 2.0
@@ -195,6 +196,7 @@ class HubConfig:
             "port": self.port,
             "max_concurrent_gpus": self.max_concurrent_gpus,
             "adopt_blank_external_gpus": self.adopt_blank_external_gpus,
+            "comfy3d_pin_verified": self.comfy3d_pin_verified,
             "token_refresh_margin_sec": self.token_refresh_margin_sec,
             "reaper_interval_sec": self.reaper_interval_sec,
             "job_poll_interval_sec": self.job_poll_interval_sec,
@@ -222,6 +224,7 @@ class HubConfig:
                 "port",
                 "max_concurrent_gpus",
                 "adopt_blank_external_gpus",
+                "comfy3d_pin_verified",
                 "token_refresh_margin_sec",
                 "reaper_interval_sec",
                 "job_poll_interval_sec",

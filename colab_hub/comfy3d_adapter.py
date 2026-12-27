@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import sys
 import tempfile
@@ -12,7 +13,9 @@ from typing import Any
 
 from . import transport
 
-ALL_MODEL_PACKS: tuple[str, ...] = ("core", "ultratex", "refine", "refine1536", "multiview")
+_LOG = logging.getLogger(__name__)
+
+ALL_MODEL_PACKS: tuple[str, ...] = ("core", "ultratex", "refine", "refine1536", "multiview", "pixal3d")
 DEFAULT_COMFY_JOB_TIMEOUT_S = 3600  # Avoid upstream 600s default cutting off long multi-stage pipelines
 _SAFE_PREFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_\-]{0,95}$")
 
@@ -23,6 +26,14 @@ def _load_workflow_composer(comfy3d_root: Path):
         sys.path.insert(0, colab_dir)
     import workflow_composer as wc  # type: ignore
     return wc
+
+
+def _load_image_hygiene(comfy3d_root: Path):
+    colab_dir = str(comfy3d_root / "colab")
+    if colab_dir not in sys.path:
+        sys.path.insert(0, colab_dir)
+    import image_hygiene as ih  # type: ignore
+    return ih
 
 
 def sanitize_prefix(prefix: str) -> str:
@@ -148,16 +159,23 @@ def _build_spec_dict_for_infer(params: dict[str, Any]) -> dict[str, Any]:
         spec["mesh"] = "dummy.glb"
 
     for key in (
-        "tier", "pipeline", "multiview", "geom", "refine", "tex", "preset",
+        "tier", "pipeline", "multiview", "geom", "refine", "tex", "preset", "material_preset",
         "remesh_res", "remesh_smooth_iters", "remesh_fill",
-        "faces", "keep_highpoly", "tex_size", "export_maps", "preview_preset",
-        "mv_fov", "seed",
+        "faces", "decimate_mode", "crease_angle", "uv_segmenter", "uv_padding",
+        "keep_highpoly", "tex_size", "export_maps", "preview_preset",
+        "bg_res", "pad_factor", "grow_mask", "mv_fov", "view_convention",
+        "alpha_hygiene", "alpha_threshold", "alpha_min_component_ratio",
+        "ultratex_mr_lora", "ultratex_albedo_lora", "ultratex_steps", "ultratex_blend_exp",
+        "ao_strength", "ao_max_dist", "ao_samples",
+        "seed",
     ):
         if params.get(key) is not None:
             spec[key] = params[key]
 
     if params.get("remesh_qef") is not None:
         spec["remesh_qef"] = parse_bool_param(params["remesh_qef"])
+    if params.get("qa_normal_panel") is not None:
+        spec["qa_normal_panel"] = parse_bool_param(params["qa_normal_panel"])
 
     if params.get("alpha") is not None:
         alpha_str = str(params["alpha"]).strip().lower()
@@ -172,56 +190,170 @@ def _build_spec_dict_for_infer(params: dict[str, Any]) -> dict[str, Any]:
     return spec
 
 
+def parse_seeds_param(raw: Any) -> list[int]:
+    if raw is None:
+        return []
+    if isinstance(raw, int):
+        return [int(raw)]
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return []
+        if s.startswith("["):
+            parsed = json.loads(s)
+            if not isinstance(parsed, list):
+                raise ValueError(f"Invalid `seeds`: expected list of ints, got {raw!r}")
+            return [int(x) for x in parsed]
+        return [int(tok.strip()) for tok in s.split(",") if tok.strip()]
+    if isinstance(raw, (list, tuple)):
+        return [int(x) for x in raw]
+    raise ValueError(f"Invalid `seeds` value: {raw!r}")
+
+
+def parse_variants_param(raw: Any) -> list[dict[str, Any]]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return []
+        p = Path(s)
+        if p.is_file():
+            parsed = json.loads(p.read_text(encoding="utf-8-sig"))
+        else:
+            parsed = json.loads(s)
+    else:
+        parsed = raw
+    if not isinstance(parsed, list):
+        raise ValueError(f"Invalid `variants`: expected a JSON list of override dicts, got {type(parsed).__name__}")
+    out: list[dict[str, Any]] = []
+    for idx, item in enumerate(parsed):
+        if not isinstance(item, dict):
+            raise ValueError(f"Invalid `variants[{idx}]`: expected dict, got {type(item).__name__}")
+        out.append(dict(item))
+    return out
+
+
+def is_batch_request(params: dict[str, Any]) -> bool:
+    return bool(parse_seeds_param(params.get("seeds")) or parse_variants_param(params.get("variants")))
+
+
+def expand_batch_variants(params: dict[str, Any]) -> list[dict[str, Any]]:
+    """Expand `seeds` and/or `variants` into concrete per-candidate override dicts."""
+    seeds = parse_seeds_param(params.get("seeds"))
+    variants = parse_variants_param(params.get("variants"))
+    if not seeds and not variants:
+        return []
+    if seeds and not variants:
+        return [{"seed": s} for s in seeds]
+    if variants and not seeds:
+        return [dict(v) for v in variants]
+    # Cartesian product when both variants and seeds are provided
+    expanded: list[dict[str, Any]] = []
+    for v in variants:
+        for s in seeds:
+            merged = dict(v)
+            merged["seed"] = s
+            expanded.append(merged)
+    return expanded
+
+
 def infer_required_packs(comfy3d_root: Path, params: dict[str, Any]) -> list[str]:
-    """Compute required ComfyUI 3D model packs locally before touching the GPU (including explicit `bootstrap_packs`)."""
+    """Compute required ComfyUI 3D model packs locally before touching the GPU (including batch variants & explicit `bootstrap_packs`)."""
     explicit_bp = params.get("bootstrap_packs")
     explicit_packs = expand_bootstrap_packs(explicit_bp) if explicit_bp else []
 
-    if params.get("workflow_json"):
+    if params.get("workflow_json") and not is_batch_request(params):
         return explicit_packs if explicit_packs else ["core"]
 
     wc = _load_workflow_composer(comfy3d_root)
-    spec_dict = _build_spec_dict_for_infer(params)
-    spec = wc.spec_from_dict(spec_dict)
-    composed = wc.compose_workflow(spec)
-    packs = list(composed.required_packs)
+    candidate_overrides = expand_batch_variants(params)
+    packs: list[str] = []
+
+    if candidate_overrides:
+        for ov in candidate_overrides:
+            merged = dict(params)
+            merged.pop("seeds", None)
+            merged.pop("variants", None)
+            for k, v in ov.items():
+                if k not in ("label", "suffix"):
+                    merged[k] = v
+            if merged.get("workflow_json"):
+                cand_packs = ["core"]
+            else:
+                spec = wc.spec_from_dict(_build_spec_dict_for_infer(merged))
+                cand_packs = list(wc.compose_workflow(spec).required_packs)
+            for pk in cand_packs:
+                if pk not in packs:
+                    packs.append(pk)
+    else:
+        spec_dict = _build_spec_dict_for_infer(params)
+        spec = wc.spec_from_dict(spec_dict)
+        composed = wc.compose_workflow(spec)
+        packs = list(composed.required_packs)
+
     for pk in explicit_packs:
         if pk not in packs:
             packs.append(pk)
     return packs
 
 
-def prepare_and_upload_inputs(
+_SCALAR_CLI_FLAGS: tuple[tuple[str, str], ...] = (
+    ("tier", "--tier"),
+    ("pipeline", "--pipeline"),
+    ("geom", "--geom"),
+    ("refine", "--refine"),
+    ("tex", "--tex"),
+    ("preset", "--preset"),
+    ("material_preset", "--material-preset"),
+    ("remesh_res", "--remesh-res"),
+    ("remesh_smooth_iters", "--remesh-smooth-iters"),
+    ("remesh_fill", "--remesh-fill"),
+    ("faces", "--faces"),
+    ("decimate_mode", "--decimate-mode"),
+    ("crease_angle", "--crease-angle"),
+    ("uv_segmenter", "--uv-segmenter"),
+    ("uv_padding", "--uv-padding"),
+    ("tex_size", "--tex-size"),
+    ("preview_preset", "--preview-preset"),
+    ("alpha", "--alpha"),
+    ("alpha_hygiene", "--alpha-hygiene"),
+    ("alpha_threshold", "--alpha-threshold"),
+    ("alpha_min_component_ratio", "--alpha-min-component-ratio"),
+    ("bg_res", "--bg-res"),
+    ("pad_factor", "--pad-factor"),
+    ("grow_mask", "--grow-mask"),
+    ("mv_fov", "--mv-fov"),
+    ("view_convention", "--view-convention"),
+    ("ultratex_mr_lora", "--ultratex-mr-lora"),
+    ("ultratex_albedo_lora", "--ultratex-albedo-lora"),
+    ("ultratex_steps", "--ultratex-steps"),
+    ("ultratex_blend_exp", "--ultratex-blend-exp"),
+    ("ao_strength", "--ao-strength"),
+    ("ao_max_dist", "--ao-max-dist"),
+    ("ao_samples", "--ao-samples"),
+    ("seed", "--seed"),
+)
+
+
+def _upload_shared_inputs(
     colab_url: str,
     token: str,
     comfy3d_root: Path,
     job_id: str,
+    user_prefix: str,
     params: dict[str, Any],
-) -> tuple[list[str], str, list[str]]:
-    """
-    Upload all local inputs with job_id isolation and build the `colab_job_runner.py run` argv list.
-    Returns: (cmd_argv, remote_manifest_rel_path, reassemble_abs_paths).
-    """
+) -> tuple[dict[str, Any], list[str]]:
+    """Upload all local inputs once with job_id isolation; return `(remote_input_refs, reassemble_abs_paths)`."""
     wc = _load_workflow_composer(comfy3d_root)
-    user_prefix = sanitize_prefix(params.get("prefix") or "asset")
-    remote_prefix = f"{job_id}_{user_prefix}"
     reassemble_paths: list[str] = []
-    pj_dict = _load_params_json_dict(params.get("params_json"))
-
-    cmd: list[str] = [
-        "python3",
-        "/content/colab-comfy3d/colab/colab_job_runner.py",
-        "run",
-        "--prefix",
-        remote_prefix,
-    ]
+    refs: dict[str, Any] = {}
 
     split_2x2 = bool(params.get("split_2x2", False))
     grid_order_str = str(params.get("grid_order") or "front,right,back,left")
     trim_border = int(params.get("trim_border") or 0)
 
     extra_views_remote: dict[str, str] = {}
-
     image_local = params.get("image")
     if split_2x2 and not image_local:
         raise ValueError("`split_2x2=True` requires `image` pointing to a local 2x2 turnaround image.")
@@ -232,6 +364,13 @@ def prepare_and_upload_inputs(
             order = wc.parse_grid_order(grid_order_str)
             with tempfile.TemporaryDirectory() as td:
                 split_files = wc.split_grid_2x2(img_p, Path(td), f"{job_id}_{user_prefix}", order, trim_border)
+                try:
+                    ih = _load_image_hygiene(comfy3d_root)
+                    insp = ih.inspect_turnaround_views(split_files)
+                    for w_msg in insp.get("warnings") or []:
+                        _LOG.warning("Turnaround preflight warning (%s): %s", user_prefix, w_msg)
+                except Exception as exc:
+                    _LOG.debug("Local turnaround inspection skipped: %s", exc)
                 front_name = None
                 for vname, vpath in split_files.items():
                     remote_rel = f"content/ComfyUI/input/{vpath.name}"
@@ -243,11 +382,11 @@ def prepare_and_upload_inputs(
                     else:
                         extra_views_remote[vname] = vpath.name
             if front_name:
-                cmd.extend(["--image", front_name])
+                refs["image"] = front_name
         else:
             fname, reasm = _upload_input_with_job_prefix(colab_url, token, img_p, job_id, "img")
             reassemble_paths.extend(reasm)
-            cmd.extend(["--image", fname])
+            refs["image"] = fname
 
     extra_views_in = params.get("extra_views")
     if isinstance(extra_views_in, str) and extra_views_in.strip():
@@ -261,19 +400,19 @@ def prepare_and_upload_inputs(
             extra_views_remote[str(view_key)] = vname
 
     if extra_views_remote:
-        cmd.extend(["--extra-views", json.dumps(extra_views_remote, ensure_ascii=False)])
+        refs["extra_views"] = extra_views_remote
 
-    for local_arg, cli_flag, tag in (
-        ("mesh", "--mesh", "mesh"),
-        ("normal", "--normal", "norm"),
-        ("normal_map", "--normal-map", "nmap"),
-        ("ao_map", "--ao-map", "aomap"),
+    for local_arg, tag in (
+        ("mesh", "mesh"),
+        ("normal", "norm"),
+        ("normal_map", "nmap"),
+        ("ao_map", "aomap"),
     ):
         val = params.get(local_arg)
         if val:
             fname, reasm = _upload_input_with_job_prefix(colab_url, token, Path(str(val)), job_id, tag)
             reassemble_paths.extend(reasm)
-            cmd.extend([cli_flag, fname])
+            refs[local_arg] = fname
 
     wf_json_local = params.get("workflow_json")
     if wf_json_local:
@@ -282,27 +421,51 @@ def prepare_and_upload_inputs(
             raise FileNotFoundError(f"workflow_json file not found: {wf_p}")
         wf_remote = f"content/colab-hub/jobs/{job_id}/external_workflow.json"
         transport.upload_file(colab_url, token, wf_p, wf_remote)
-        cmd.extend(["--workflow-json", f"/{wf_remote}"])
+        refs["workflow_json"] = f"/{wf_remote}"
 
-    # Scalar flags
-    scalar_flags = (
-        ("tier", "--tier"),
-        ("pipeline", "--pipeline"),
-        ("geom", "--geom"),
-        ("refine", "--refine"),
-        ("tex", "--tex"),
-        ("preset", "--preset"),
-        ("remesh_res", "--remesh-res"),
-        ("remesh_smooth_iters", "--remesh-smooth-iters"),
-        ("remesh_fill", "--remesh-fill"),
-        ("faces", "--faces"),
-        ("tex_size", "--tex-size"),
-        ("preview_preset", "--preview-preset"),
-        ("alpha", "--alpha"),
-        ("mv_fov", "--mv-fov"),
-        ("seed", "--seed"),
-    )
-    for key, flag in scalar_flags:
+    return refs, reassemble_paths
+
+
+def prepare_and_upload_inputs(
+    colab_url: str,
+    token: str,
+    comfy3d_root: Path,
+    job_id: str,
+    params: dict[str, Any],
+) -> tuple[list[str], str, list[str]]:
+    """
+    Upload all local inputs with job_id isolation and build the `colab_job_runner.py run` argv list.
+    Returns: (cmd_argv, remote_manifest_rel_path, reassemble_abs_paths).
+    """
+    user_prefix = sanitize_prefix(params.get("prefix") or "asset")
+    remote_prefix = f"{job_id}_{user_prefix}"
+    pj_dict = _load_params_json_dict(params.get("params_json"))
+
+    refs, reassemble_paths = _upload_shared_inputs(colab_url, token, comfy3d_root, job_id, user_prefix, params)
+
+    cmd: list[str] = [
+        "python3",
+        "/content/colab-comfy3d/colab/colab_job_runner.py",
+        "run",
+        "--prefix",
+        remote_prefix,
+    ]
+
+    if refs.get("image"):
+        cmd.extend(["--image", str(refs["image"])])
+    if refs.get("extra_views"):
+        cmd.extend(["--extra-views", json.dumps(refs["extra_views"], ensure_ascii=False)])
+    for key, flag in (
+        ("mesh", "--mesh"),
+        ("normal", "--normal"),
+        ("normal_map", "--normal-map"),
+        ("ao_map", "--ao-map"),
+        ("workflow_json", "--workflow-json"),
+    ):
+        if refs.get(key):
+            cmd.extend([flag, str(refs[key])])
+
+    for key, flag in _SCALAR_CLI_FLAGS:
         if params.get(key) is not None:
             cmd.extend([flag, str(params[key])])
 
@@ -313,6 +476,9 @@ def prepare_and_upload_inputs(
     if params.get("remesh_qef") is not None:
         qef_val = "true" if parse_bool_param(params["remesh_qef"]) else "false"
         cmd.extend(["--remesh-qef", qef_val])
+    if params.get("qa_normal_panel") is not None:
+        qn_val = "true" if parse_bool_param(params["qa_normal_panel"]) else "false"
+        cmd.extend(["--qa-normal-panel", qn_val])
 
     # Boolean store_true flags (+ auto-multiview when split_2x2 is used without explicit geom/pipeline)
     enable_multiview = bool(params.get("multiview")) or _should_auto_multiview(params, pj_dict)
@@ -339,6 +505,158 @@ def prepare_and_upload_inputs(
 
     remote_manifest = f"content/ComfyUI/output/3d/{remote_prefix}_manifest.json"
     return cmd, remote_manifest, reassemble_paths
+
+
+def prepare_and_upload_batch(
+    colab_url: str,
+    token: str,
+    comfy3d_root: Path,
+    job_id: str,
+    params: dict[str, Any],
+) -> tuple[list[str], str, list[str]]:
+    """
+    Upload shared inputs once, upload a multi-candidate `batch_jobs.json`, and build
+    `colab_job_runner.py batch --manifest ... --compare-out ... --summary-out ...`.
+    Returns: (cmd_argv, remote_batch_manifest_rel_path, reassemble_abs_paths).
+    """
+    user_prefix = sanitize_prefix(params.get("prefix") or "asset")
+    remote_prefix = f"{job_id}_{user_prefix}"
+    pj_dict = _load_params_json_dict(params.get("params_json"))
+    candidate_overrides = expand_batch_variants(params)
+    if not candidate_overrides:
+        raise ValueError("prepare_and_upload_batch requires non-empty `seeds` or `variants`.")
+
+    refs, reassemble_paths = _upload_shared_inputs(colab_url, token, comfy3d_root, job_id, user_prefix, params)
+    job_timeout = int(params["timeout"]) if params.get("timeout") is not None else DEFAULT_COMFY_JOB_TIMEOUT_S
+
+    base_job: dict[str, Any] = {}
+    if pj_dict:
+        base_job["params_json"] = pj_dict
+    base_job.update(refs)
+    for key, _flag in _SCALAR_CLI_FLAGS:
+        if params.get(key) is not None:
+            base_job[key] = params[key]
+    if params.get("remesh_qef") is not None:
+        base_job["remesh_qef"] = parse_bool_param(params["remesh_qef"])
+    if params.get("qa_normal_panel") is not None:
+        base_job["qa_normal_panel"] = parse_bool_param(params["qa_normal_panel"])
+    if bool(params.get("multiview")) or _should_auto_multiview(params, pj_dict):
+        base_job["multiview"] = True
+    if params.get("keep_highpoly"):
+        base_job["keep_highpoly"] = True
+    if params.get("export_maps"):
+        base_job["export_maps"] = True
+    overrides = params.get("overrides") or params.get("override") or []
+    if isinstance(overrides, str):
+        overrides = [overrides]
+    if overrides:
+        base_job["overrides"] = list(overrides)
+    base_job["timeout"] = job_timeout
+
+    jobs_payload: list[dict[str, Any]] = []
+    for idx, cand_ov in enumerate(candidate_overrides):
+        entry = dict(base_job)
+        label = cand_ov.get("label") or cand_ov.get("suffix")
+        clean_ov = {k: v for k, v in cand_ov.items() if k not in ("label", "suffix")}
+        for k, v in clean_ov.items():
+            if k in ("remesh_qef", "qa_normal_panel") and v is not None:
+                entry[k] = parse_bool_param(v)
+            else:
+                entry[k] = v
+
+        seed_tag = entry.get("seed", 42)
+        suffix_part = f"_{sanitize_prefix(str(label))}" if label else ""
+        entry["prefix"] = f"{remote_prefix}_v{idx + 1:02d}_s{seed_tag}{suffix_part}"
+        entry["variant_index"] = idx + 1
+        if label:
+            entry["variant_label"] = str(label)
+        entry["variant_overrides"] = clean_ov
+        jobs_payload.append(entry)
+
+    batch_jobs_remote = f"content/colab-hub/jobs/{job_id}/batch_jobs.json"
+    transport.put_json(colab_url, token, jobs_payload, batch_jobs_remote)
+
+    compare_remote = f"content/ComfyUI/output/3d/{remote_prefix}_compare_sheet.png"
+    summary_remote = f"content/ComfyUI/output/3d/{remote_prefix}_batch_manifest.json"
+    cmd = [
+        "python3",
+        "/content/colab-comfy3d/colab/colab_job_runner.py",
+        "batch",
+        "--manifest",
+        f"/{batch_jobs_remote}",
+        "--compare-out",
+        f"/{compare_remote}",
+        "--summary-out",
+        f"/{summary_remote}",
+    ]
+    return cmd, summary_remote, reassemble_paths
+
+
+def download_batch_outputs(
+    colab_url: str,
+    token: str,
+    remote_batch_manifest: str,
+    out_dir: Path,
+    include_all_glbs: bool = False,
+) -> dict[str, Any]:
+    """Download `batch_manifest.json`, `compare_sheet.png`, and every succeeded candidate's artifacts locally."""
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    local_batch_manifest = out_dir / Path(remote_batch_manifest).name
+    transport.download_file(colab_url, token, remote_batch_manifest, local_batch_manifest)
+    summary = json.loads(local_batch_manifest.read_text(encoding="utf-8-sig"))
+
+    compare_local: str | None = None
+    if summary.get("compare_sheet_remote"):
+        cmp_dst = out_dir / Path(summary["compare_sheet_remote"]).name
+        transport.download_file(colab_url, token, summary["compare_sheet_remote"], cmp_dst)
+        compare_local = str(cmp_dst)
+
+    candidates_out: list[dict[str, Any]] = []
+    for idx, entry in enumerate(summary.get("results") or []):
+        if not entry.get("ok"):
+            candidates_out.append({
+                "ok": False,
+                "variant_index": entry.get("variant_index", idx + 1),
+                "variant_label": entry.get("variant_label"),
+                "variant_overrides": entry.get("variant_overrides"),
+                "prefix": entry.get("prefix"),
+                "seed": entry.get("seed"),
+                "error": entry.get("error"),
+            })
+            continue
+
+        rm = entry.get("manifest_remote")
+        if rm:
+            cand_dl = download_manifest_outputs(
+                colab_url, token, rm, out_dir, include_all_glbs=include_all_glbs
+            )
+            candidates_out.append({
+                "ok": True,
+                "variant_index": entry.get("variant_index", idx + 1),
+                "variant_label": entry.get("variant_label"),
+                "variant_overrides": entry.get("variant_overrides"),
+                "prefix": entry.get("prefix"),
+                "seed": entry.get("seed"),
+                **cand_dl,
+            })
+        else:
+            candidates_out.append({
+                "ok": True,
+                "variant_index": entry.get("variant_index", idx + 1),
+                "prefix": entry.get("prefix"),
+                "seed": entry.get("seed"),
+            })
+
+    return {
+        "batch": True,
+        "batch_manifest": str(local_batch_manifest),
+        "compare_sheet": compare_local,
+        "total": int(summary.get("total", len(candidates_out))),
+        "succeeded": int(summary.get("succeeded", sum(1 for c in candidates_out if c.get("ok")))),
+        "failed": int(summary.get("failed", sum(1 for c in candidates_out if not c.get("ok")))),
+        "candidates": candidates_out,
+    }
 
 
 def download_manifest_outputs(
@@ -409,6 +727,8 @@ def download_manifest_outputs(
     downloaded["maps"] = maps_local
     downloaded["metrics"] = manifest.get("metrics", {})
     downloaded["effective_params"] = manifest.get("effective_params", {})
+    downloaded["alpha_hygiene"] = manifest.get("alpha_hygiene", {})
+    downloaded["input_warnings"] = manifest.get("input_warnings", [])
     downloaded["elapsed_s"] = manifest.get("elapsed_s")
     downloaded["peak_vram_mib"] = manifest.get("peak_vram_mib")
     return downloaded

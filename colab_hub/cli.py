@@ -144,22 +144,45 @@ def main() -> None:
     p_c3d.add_argument("--refine")
     p_c3d.add_argument("--tex")
     p_c3d.add_argument("--preset")
+    p_c3d.add_argument("--material-preset", choices=("default", "skin_matte", "hard_surface"))
     p_c3d.add_argument("--remesh-res", type=int)
     p_c3d.add_argument("--remesh-smooth-iters", type=int)
     p_c3d.add_argument("--remesh-fill", type=float)
     p_c3d.add_argument("--remesh-qef", choices=("true", "false"))
     p_c3d.add_argument("--faces", type=int)
+    p_c3d.add_argument("--decimate-mode", choices=("qem", "midpoint"))
+    p_c3d.add_argument("--crease-angle", type=float)
+    p_c3d.add_argument("--uv-segmenter")
+    p_c3d.add_argument("--uv-padding", type=int)
     p_c3d.add_argument("--keep-highpoly", action="store_true")
     p_c3d.add_argument("--tex-size", type=int)
     p_c3d.add_argument("--export-maps", action="store_true")
     p_c3d.add_argument("--preview-preset")
+    p_c3d.add_argument("--qa-normal-panel", choices=("true", "false"))
     p_c3d.add_argument("--alpha", default="auto")
+    p_c3d.add_argument("--alpha-hygiene", choices=("auto", "off"))
+    p_c3d.add_argument("--alpha-threshold", type=int)
+    p_c3d.add_argument("--alpha-min-component-ratio", type=float)
+    p_c3d.add_argument("--bg-res", type=int)
+    p_c3d.add_argument("--pad-factor", type=float)
+    p_c3d.add_argument("--grow-mask", type=int)
     p_c3d.add_argument("--mv-fov", type=float)
+    p_c3d.add_argument("--view-convention", choices=("auto", "anatomical", "orbit"))
+    p_c3d.add_argument("--ultratex-mr-lora", type=float)
+    p_c3d.add_argument("--ultratex-albedo-lora", type=float)
+    p_c3d.add_argument("--ultratex-steps")
+    p_c3d.add_argument("--ultratex-blend-exp", type=float)
+    p_c3d.add_argument("--ao-strength", type=float)
+    p_c3d.add_argument("--ao-max-dist", type=float)
+    p_c3d.add_argument("--ao-samples", type=int)
     p_c3d.add_argument("--seed", type=int)
+    p_c3d.add_argument("--seeds", help="Comma-separated list of seeds for multi-candidate batch sampling, e.g. '42,101,202'")
+    p_c3d.add_argument("--variants", help="JSON list (or file path) of per-candidate override dicts for batch sampling")
     p_c3d.add_argument("--timeout", type=int, help="ComfyUI remote queue timeout in seconds (default: 3600)")
     p_c3d.add_argument("--params-json")
     p_c3d.add_argument("--override", dest="overrides", action="append", default=[])
     p_c3d.add_argument("--bootstrap-packs", help="Override bootstrap packs if ComfyUI is cold or packs missing (e.g. 'all')")
+    p_c3d.add_argument("--ui-tunnel", action="store_true", help="Open a temporary trycloudflare UI URL on the remote ComfyUI runtime")
     p_c3d.add_argument("--all-glbs", action="store_true")
     p_c3d.add_argument("--caller-tag")
     p_c3d.add_argument("--wait", action="store_true")
@@ -270,6 +293,14 @@ def main() -> None:
             }
             if args.remesh_qef is not None:
                 payload["remesh_qef"] = args.remesh_qef == "true"
+            if args.qa_normal_panel is not None:
+                payload["qa_normal_panel"] = args.qa_normal_panel == "true"
+            if args.seeds:
+                from . import comfy3d_adapter
+                payload["seeds"] = comfy3d_adapter.parse_seeds_param(args.seeds)
+            if args.variants:
+                from . import comfy3d_adapter
+                payload["variants"] = comfy3d_adapter.parse_variants_param(args.variants)
             res = hub.submit_comfy3d(payload)
             if args.wait and res.get("job_id"):
                 res = _wait_loop(hub, res["job_id"], args.max_wait)

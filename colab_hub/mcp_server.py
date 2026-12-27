@@ -133,9 +133,10 @@ def colab_submit_script(
 @mcp.tool(
     name="colab_submit_comfy3d",
     description=(
-        "Submit a 3D asset generation / refinement / PBR re-texturing job to the shared `comfy3d` L4 pool. "
-        "Handles script sync, ComfyUI doctor/auto-bootstrap, job-isolated input upload (including `--split-2x2` and >25 MB chunked meshes), "
-        "queued detached execution (unlimited duration), and automatic download of manifest, GLB(s), PBR maps, and QA sheet into `out_dir`. "
+        "Submit a 3D asset generation / refinement / PBR re-texturing job (or multi-candidate batch via `seeds` / `variants`) "
+        "to the shared `comfy3d` L4 pool. Handles script sync, ComfyUI doctor/auto-bootstrap (with verified commit pinning and optional `ui_tunnel`), "
+        "job-isolated input upload (including `--split-2x2`, Alpha Hygiene, and >25 MB chunked meshes), queued detached execution, "
+        "and Range-chunked auto-download of manifest(s), GLB(s), PBR maps, QA sheet, and batch `compare_sheet.png` into `out_dir`. "
         "Returns `job_id` immediately; follow up with `colab_job_wait`."
     ),
 )
@@ -159,22 +160,45 @@ def colab_submit_comfy3d(
     refine: str | None = None,
     tex: str | None = None,
     preset: str | None = None,
+    material_preset: str | None = None,
     remesh_res: int | None = None,
     remesh_smooth_iters: int | None = None,
     remesh_fill: float | None = None,
     remesh_qef: bool | None = None,
     faces: int | None = None,
+    decimate_mode: str | None = None,
+    crease_angle: float | None = None,
+    uv_segmenter: str | None = None,
+    uv_padding: int | None = None,
     keep_highpoly: bool = False,
     tex_size: int | None = None,
     export_maps: bool = False,
     preview_preset: str | None = None,
+    qa_normal_panel: bool | None = None,
     alpha: str = "auto",
+    alpha_hygiene: str | None = None,
+    alpha_threshold: int | None = None,
+    alpha_min_component_ratio: float | None = None,
+    bg_res: int | None = None,
+    pad_factor: float | None = None,
+    grow_mask: int | None = None,
     mv_fov: float | None = None,
+    view_convention: str | None = None,
+    ultratex_mr_lora: float | None = None,
+    ultratex_albedo_lora: float | None = None,
+    ultratex_steps: str | None = None,
+    ultratex_blend_exp: float | None = None,
+    ao_strength: float | None = None,
+    ao_max_dist: float | None = None,
+    ao_samples: int | None = None,
     seed: int | None = None,
+    seeds: list[int] | None = None,
+    variants: list[dict[str, Any]] | None = None,
     timeout: int | None = None,
     params_json: dict[str, Any] | str | None = None,
     overrides: list[str] | None = None,
     bootstrap_packs: str | None = None,
+    ui_tunnel: bool = False,
     all_glbs: bool = False,
     caller_tag: str | None = None,
 ) -> str:
@@ -198,22 +222,45 @@ def colab_submit_comfy3d(
         "refine": refine,
         "tex": tex,
         "preset": preset,
+        "material_preset": material_preset,
         "remesh_res": remesh_res,
         "remesh_smooth_iters": remesh_smooth_iters,
         "remesh_fill": remesh_fill,
         "remesh_qef": remesh_qef,
         "faces": faces,
+        "decimate_mode": decimate_mode,
+        "crease_angle": crease_angle,
+        "uv_segmenter": uv_segmenter,
+        "uv_padding": uv_padding,
         "keep_highpoly": keep_highpoly,
         "tex_size": tex_size,
         "export_maps": export_maps,
         "preview_preset": preview_preset,
+        "qa_normal_panel": qa_normal_panel,
         "alpha": alpha,
+        "alpha_hygiene": alpha_hygiene,
+        "alpha_threshold": alpha_threshold,
+        "alpha_min_component_ratio": alpha_min_component_ratio,
+        "bg_res": bg_res,
+        "pad_factor": pad_factor,
+        "grow_mask": grow_mask,
         "mv_fov": mv_fov,
+        "view_convention": view_convention,
+        "ultratex_mr_lora": ultratex_mr_lora,
+        "ultratex_albedo_lora": ultratex_albedo_lora,
+        "ultratex_steps": ultratex_steps,
+        "ultratex_blend_exp": ultratex_blend_exp,
+        "ao_strength": ao_strength,
+        "ao_max_dist": ao_max_dist,
+        "ao_samples": ao_samples,
         "seed": seed,
+        "seeds": seeds,
+        "variants": variants,
         "timeout": timeout,
         "params_json": params_json,
         "overrides": overrides or [],
         "bootstrap_packs": bootstrap_packs,
+        "ui_tunnel": ui_tunnel,
         "all_glbs": all_glbs,
         "caller_tag": caller_tag,
     }
@@ -222,6 +269,8 @@ def colab_submit_comfy3d(
     clean["out_dir"] = out_dir
     if remesh_qef is not None:
         clean["remesh_qef"] = remesh_qef
+    if qa_normal_panel is not None:
+        clean["qa_normal_panel"] = qa_normal_panel
     return _safe_call(lambda: _hub().submit_comfy3d(clean))
 
 

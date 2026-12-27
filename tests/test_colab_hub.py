@@ -87,10 +87,12 @@ class FakeColabBackend:
         self.peak_concurrent_gpus: int = 0
         self.exec_order: list[str] = []
         self.ws_calls: list[dict[str, Any]] = []
+        self.launched_cmds: list[list[str]] = []
         self.cancel_snippets: list[str] = []
         self.job_delay_s: float = 0.05
         self.comfy_doctor_stdout: str = ""
         self.sfx_doctor_stdout: str = ""
+        self.simulate_batch_fail_index: int | None = None
         self.simulate_oom_stall: bool = False
         self.simulate_cancel_exit_neg15: bool = False
         self.simulate_ws_auth_expired_once: bool = False
@@ -210,6 +212,7 @@ class FakeColabBackend:
             spec = json.loads(self.fs.files[rt.url][f"{job_dir_rel}/job_spec.json"].decode("utf-8"))
             job_id = spec["job_id"]
             cmd = spec["cmd"]
+            self.launched_cmds.append(list(cmd))
 
             def _sim_worker() -> None:
                 self.exec_order.append(f"start:{job_id}")
@@ -237,8 +240,66 @@ class FakeColabBackend:
                     self.exec_order.append(f"end:{job_id}")
                     return
 
-                # Produce expected outputs when simulating comfy3d or sfx jobs
-                if "colab_job_runner.py" in " ".join(cmd) and "run" in cmd:
+                # Produce expected outputs when simulating comfy3d, bootstrap, or sfx jobs
+                stdout_extra = ""
+                if "bootstrap_comfy3d.py" in " ".join(cmd):
+                    boot_out = {"ok": True, "port": 8188}
+                    if "--ui-tunnel" in cmd:
+                        boot_out["ui_tunnel_url"] = "https://fake-ui.trycloudflare.com"
+                    stdout_extra = json.dumps(boot_out) + "\n"
+                elif "colab_job_runner.py" in " ".join(cmd) and "batch" in cmd:
+                    man_in_abs = cmd[cmd.index("--manifest") + 1].lstrip("/")
+                    cmp_out_abs = cmd[cmd.index("--compare-out") + 1].lstrip("/") if "--compare-out" in cmd else None
+                    sum_out_abs = cmd[cmd.index("--summary-out") + 1].lstrip("/")
+                    jobs_list = json.loads(self.fs.files[rt.url][man_in_abs].decode("utf-8"))
+                    batch_results = []
+                    for bidx, bj in enumerate(jobs_list):
+                        pref = bj["prefix"]
+                        if self.simulate_batch_fail_index is not None and bidx == self.simulate_batch_fail_index:
+                            batch_results.append({
+                                "ok": False,
+                                "index": bidx,
+                                "variant_index": bj.get("variant_index", bidx + 1),
+                                "prefix": pref,
+                                "seed": bj.get("seed"),
+                                "error": "Simulated candidate failure",
+                            })
+                            continue
+                        glb_rel = f"content/ComfyUI/output/3d/{pref}_00001_.glb"
+                        qa_rel = f"content/ComfyUI/output/3d/{pref}_qa_sheet.png"
+                        man_rel = f"content/ComfyUI/output/3d/{pref}_manifest.json"
+                        self.fs.files[rt.url][glb_rel] = f"glTF-{pref}".encode("utf-8")
+                        self.fs.files[rt.url][qa_rel] = b"\x89PNG\r\n\x1a\nqa"
+                        cand_manifest = {
+                            "ok": True,
+                            "prefix": pref,
+                            "seed": bj.get("seed"),
+                            "variant_index": bj.get("variant_index", bidx + 1),
+                            "variant_label": bj.get("variant_label"),
+                            "variant_overrides": bj.get("variant_overrides"),
+                            "primary_glb_remote": glb_rel,
+                            "highpoly_glb_remote": None,
+                            "qa_sheet_remote": qa_rel,
+                            "manifest_remote": man_rel,
+                            "maps_remote": {},
+                            "metrics": {"faces": 15000},
+                            "effective_params": {"seed": bj.get("seed"), "geom": bj.get("geom", "trellis2")},
+                        }
+                        self.fs.files[rt.url][man_rel] = json.dumps(cand_manifest).encode("utf-8")
+                        batch_results.append(cand_manifest)
+                    if cmp_out_abs:
+                        self.fs.files[rt.url][cmp_out_abs] = b"\x89PNG\r\n\x1a\ncompare"
+                    summary_payload = {
+                        "ok": all(r.get("ok") for r in batch_results),
+                        "total": len(batch_results),
+                        "succeeded": sum(1 for r in batch_results if r.get("ok")),
+                        "failed": sum(1 for r in batch_results if not r.get("ok")),
+                        "compare_sheet_remote": cmp_out_abs,
+                        "batch_manifest_remote": sum_out_abs,
+                        "results": batch_results,
+                    }
+                    self.fs.files[rt.url][sum_out_abs] = json.dumps(summary_payload).encode("utf-8")
+                elif "colab_job_runner.py" in " ".join(cmd) and "run" in cmd:
                     pref = cmd[cmd.index("--prefix") + 1]
                     glb_rel = f"content/ComfyUI/output/3d/{pref}_00001_.glb"
                     qa_rel = f"content/ComfyUI/output/3d/{pref}_qa_sheet.png"
@@ -273,7 +334,7 @@ class FakeColabBackend:
                         {"ok": True, "batch_name": batch_name, "clips": [{"id": "hit", "remote_path": clip_rel}]}
                     ).encode("utf-8")
 
-                self.fs.files[rt.url][f"{job_dir_rel}/stdout.log"] = f"DONE {job_id}\n".encode("utf-8")
+                self.fs.files[rt.url][f"{job_dir_rel}/stdout.log"] = f"{stdout_extra}DONE {job_id}\n".encode("utf-8")
                 self.fs.files[rt.url][f"{job_dir_rel}/stderr.log"] = b""
                 self.fs.files[rt.url][st_path] = json.dumps(
                     {"job_id": job_id, "state": "succeeded", "pgid": 1234, "wrapper_pid": 1233, "exit_code": 0, "elapsed_s": self.job_delay_s}
@@ -1118,3 +1179,328 @@ def test_transport_retries_transient_timeout_incomplete_read_and_503(monkeypatch
         transport.ensure_dir("https://example.colab", "tok", "content")
     assert calls["n"] == 1
     assert sleeps == []
+
+
+def test_transport_download_file_range_chunking_retry_fallback_and_cleanup(monkeypatch, tmp_path):
+    import http.client
+    import urllib.error
+
+    from colab_hub import transport
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(transport.time, "sleep", lambda d: sleeps.append(d))
+
+    class _ChunkResp:
+        def __init__(self, body: bytes, status: int = 200, headers: dict[str, str] | None = None, fail_read: Exception | None = None):
+            self._body = body
+            self.status = status
+            self.headers = headers or {}
+            self._fail_read = fail_read
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self) -> bytes:
+            if self._fail_read is not None:
+                raise self._fail_read
+            return self._body
+
+    # 1. Multi-chunk HTTP 206 Range download with mid-transfer IncompleteRead retry on chunk #2 only
+    payload = bytes((i * 37) % 256 for i in range(3500))
+    seen_ranges: list[str | None] = []
+    failed_once = {"done": False}
+
+    def _fake_range_open(req, timeout=180):
+        rng = req.get_header("Range")
+        seen_ranges.append(rng)
+        assert rng and rng.startswith("bytes=")
+        s_str, e_str = rng[6:].split("-", 1)
+        start, req_end = int(s_str), int(e_str)
+        end = min(req_end, len(payload) - 1)
+        if start == 1024 and not failed_once["done"]:
+            failed_once["done"] = True
+            return _ChunkResp(
+                b"",
+                status=206,
+                headers={"Content-Range": f"bytes {start}-{end}/{len(payload)}"},
+                fail_read=http.client.IncompleteRead(b"partial", 500),
+            )
+        chunk = payload[start : end + 1]
+        return _ChunkResp(
+            chunk,
+            status=206,
+            headers={"Content-Range": f"bytes {start}-{end}/{len(payload)}"},
+        )
+
+    monkeypatch.setattr(transport.urllib.request, "urlopen", _fake_range_open)
+    dst1 = tmp_path / "model.glb"
+    nbytes = transport.download_file("https://example.colab", "tok", "content/model.glb", dst1, chunk_size=1024)
+    assert nbytes == len(payload)
+    assert dst1.read_bytes() == payload
+    assert not dst1.with_name("model.glb.downloading").exists()
+    assert seen_ranges == [
+        "bytes=0-1023",
+        "bytes=1024-2047",
+        "bytes=1024-2047",  # only chunk 2 retried!
+        "bytes=2048-3071",
+        "bytes=3072-3499",
+    ]
+    assert sleeps == [1.0]
+
+    # 2. HTTP 200 OK fallback (server ignores Range)
+    sleeps.clear()
+
+    def _fake_200_open(req, timeout=180):
+        return _ChunkResp(b"small-file-200", status=200, headers={"Content-Length": "14"})
+
+    monkeypatch.setattr(transport.urllib.request, "urlopen", _fake_200_open)
+    dst2 = tmp_path / "small.bin"
+    assert transport.download_file("https://example.colab", "tok", "content/small.bin", dst2, chunk_size=1024) == 14
+    assert dst2.read_bytes() == b"small-file-200"
+    assert not dst2.with_name("small.bin.downloading").exists()
+
+    # 3. Empty file HTTP 416 Content-Range: bytes */0
+    def _fake_416_empty(req, timeout=180):
+        raise urllib.error.HTTPError(req.full_url, 416, "Range Not Satisfiable", {"Content-Range": "bytes */0"}, None)
+
+    monkeypatch.setattr(transport.urllib.request, "urlopen", _fake_416_empty)
+    dst_empty = tmp_path / "empty.txt"
+    assert transport.download_file("https://example.colab", "tok", "content/empty.txt", dst_empty, chunk_size=1024) == 0
+    assert dst_empty.read_bytes() == b""
+
+    # 4. Mid-download mismatched Content-Range cleans up .downloading temp file
+    def _fake_corrupt_second_chunk(req, timeout=180):
+        rng = req.get_header("Range")
+        if rng == "bytes=0-1023":
+            return _ChunkResp(b"A" * 1024, status=206, headers={"Content-Range": "bytes 0-1023/2048"})
+        return _ChunkResp(b"B" * 1024, status=206, headers={"Content-Range": "bytes 1024-2047/9999"})
+
+    monkeypatch.setattr(transport.urllib.request, "urlopen", _fake_corrupt_second_chunk)
+    dst_bad = tmp_path / "corrupt.glb"
+    with pytest.raises(RuntimeError, match="Content-Range mismatch"):
+        transport.download_file("https://example.colab", "tok", "content/corrupt.glb", dst_bad, chunk_size=1024)
+    assert not dst_bad.exists()
+    assert not dst_bad.with_name("corrupt.glb.downloading").exists()
+
+    # 5. Auth expiry (401) raises ProxyAuthExpiredError without retrying and cleans up .downloading
+    sleeps.clear()
+    auth_calls = {"n": 0}
+
+    def _fake_auth_fail(req, timeout=180):
+        auth_calls["n"] += 1
+        raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, None)
+
+    monkeypatch.setattr(transport.urllib.request, "urlopen", _fake_auth_fail)
+    dst_auth = tmp_path / "auth.glb"
+    with pytest.raises(transport.ProxyAuthExpiredError):
+        transport.download_file("https://example.colab", "tok", "content/auth.glb", dst_auth, chunk_size=1024)
+    assert auth_calls["n"] == 1
+    assert sleeps == []
+    assert not dst_auth.with_name("auth.glb.downloading").exists()
+
+
+def test_comfy3d_high_freq_params_passthrough_adapter_cli_and_mcp(patched_env, tmp_path, monkeypatch):
+    import argparse
+    from colab_hub import mcp_server
+
+    cfg, _backend, _fs = patched_env
+    comfy_root = Path(cfg.comfy3d_root)
+    img = tmp_path / "hero.png"
+    img.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+
+    all_new_params = {
+        "prefix": "full_passthrough",
+        "image": str(img),
+        "geom": "pixal3d",
+        "tex": "ultratex",
+        "decimate_mode": "midpoint",
+        "bg_res": 2048,
+        "pad_factor": 1.15,
+        "grow_mask": -2,
+        "crease_angle": 65.0,
+        "uv_segmenter": "xatlas",
+        "uv_padding": 6,
+        "ultratex_mr_lora": 0.72,
+        "ultratex_albedo_lora": 0.95,
+        "ultratex_steps": "4,8",
+        "ultratex_blend_exp": 2.5,
+        "ao_strength": 0.45,
+        "ao_max_dist": 0.2,
+        "ao_samples": 64,
+        "view_convention": "anatomical",
+        "material_preset": "skin_matte",
+        "alpha_hygiene": "auto",
+        "alpha_threshold": 28,
+        "alpha_min_component_ratio": 0.0,
+        "qa_normal_panel": False,
+        "remesh_qef": False,
+    }
+
+    # 1. Adapter emits every flag and upstream workflow_composer argparse parses them cleanly with zero unknown args!
+    cmd, _man, _reasm = comfy3d_adapter.prepare_and_upload_inputs(
+        "https://fake.colab.test", "tok", comfy_root, "c3d_all", all_new_params
+    )
+    run_args = cmd[cmd.index("run") + 1 :]
+    wc = comfy3d_adapter._load_workflow_composer(comfy_root)
+    p = argparse.ArgumentParser()
+    wc.add_composer_arguments(p, require_prefix=True)
+    p.add_argument("--timeout", type=int, default=600)
+    parsed = p.parse_args(run_args)
+    spec = wc.spec_from_dict(wc.namespace_to_spec_dict(parsed))
+    assert spec.geom == "pixal3d"
+    assert spec.decimate_mode == "midpoint"
+    assert spec.bg_res == 2048
+    assert spec.pad_factor == 1.15
+    assert spec.grow_mask == -2
+    assert spec.crease_angle == 65.0
+    assert spec.uv_segmenter == "xatlas"
+    assert spec.uv_padding == 6
+    assert spec.ultratex_mr_lora == 0.72
+    assert spec.ultratex_albedo_lora == 0.95
+    assert spec.ultratex_steps == (4, 8)
+    assert spec.ultratex_blend_exp == 2.5
+    assert spec.ao_strength == 0.45
+    assert spec.ao_max_dist == 0.2
+    assert spec.ao_samples == 64
+    assert spec.view_convention == "anatomical"
+    assert spec.material_preset == "skin_matte"
+    assert spec.alpha_hygiene == "auto"
+    assert spec.alpha_threshold == 28
+    assert spec.alpha_min_component_ratio == 0.0
+    assert spec.qa_normal_panel is False
+    assert spec.remesh_qef is False
+
+    # 2. MCP tool preserves explicit False booleans (qa_normal_panel=False, remesh_qef=False) and all new fields
+    captured: dict[str, Any] = {}
+
+    class _FakeHub:
+        def submit_comfy3d(self, payload: dict[str, Any]) -> dict[str, Any]:
+            captured.update(payload)
+            return {"ok": True, "job_id": "c3d_mcp_check"}
+
+    monkeypatch.setattr(mcp_server, "_hub", lambda: _FakeHub())
+    out = json.loads(
+        mcp_server.colab_submit_comfy3d(
+            out_dir=str(tmp_path / "out"),
+            ui_tunnel=True,
+            seeds=[42, 101],
+            **all_new_params,
+        )
+    )
+    assert out["ok"] is True
+    assert captured["qa_normal_panel"] is False
+    assert captured["remesh_qef"] is False
+    assert captured["ui_tunnel"] is True
+    assert captured["seeds"] == [42, 101]
+    assert captured["material_preset"] == "skin_matte"
+    assert captured["view_convention"] == "anatomical"
+    assert captured["decimate_mode"] == "midpoint"
+
+
+def test_comfy3d_batch_seeds_and_variants_single_upload_and_partial_failure(patched_env, tmp_path):
+    cfg, backend, fs = patched_env
+    img = tmp_path / "concept.png"
+    img.write_bytes(b"\x89PNG\r\n\x1a\nfake-concept")
+    out_dir = tmp_path / "batch_out"
+
+    # Simulate candidate #1 failing while #0 and #2 succeed
+    backend.simulate_batch_fail_index = 1
+
+    variants = [
+        {"label": "p3d_matte", "geom": "pixal3d", "material_preset": "skin_matte", "seed": 42},
+        {"label": "t2_mid", "geom": "trellis2", "ultratex_mr_lora": 0.80, "seed": 101},
+        {"label": "t2_hard", "geom": "trellis2", "material_preset": "hard_surface", "seed": 202},
+    ]
+    # Pack union across variants must include pixal3d + core + ultratex
+    packs = comfy3d_adapter.infer_required_packs(
+        Path(cfg.comfy3d_root),
+        {"prefix": "sweep", "image": str(img), "tex": "ultratex", "variants": variants},
+    )
+    assert "pixal3d" in packs and "core" in packs and "ultratex" in packs
+
+    mgr = HubManager(cfg, backend, auto_reconcile=False)
+    try:
+        j = mgr.submit_comfy3d({
+            "prefix": "sweep",
+            "out_dir": str(out_dir),
+            "image": str(img),
+            "tex": "ultratex",
+            "variants": variants,
+        })
+        done = mgr.wait_job(j["job_id"], timeout_s=10.0)
+        assert done["state"] == "succeeded", done
+        res = done["result"]
+        assert res["batch"] is True
+        assert res["total"] == 3
+        assert res["succeeded"] == 2
+        assert res["failed"] == 1
+        assert Path(res["compare_sheet"]).is_file()
+        assert Path(res["batch_manifest"]).is_file()
+
+        # Verify shared input image uploaded ONLY ONCE to content/ComfyUI/input/
+        l4_url = mgr._pools["comfy3d"].runtime.url
+        uploaded_inputs = [k for k in fs.files[l4_url] if k.startswith("content/ComfyUI/input/")]
+        assert len(uploaded_inputs) == 1
+
+        # Verify batch CLI invocation included --compare-out and --summary-out
+        batch_cmds = [c for c in backend.launched_cmds if "batch" in c and "colab_job_runner.py" in " ".join(c)]
+        assert len(batch_cmds) == 1
+        assert "--compare-out" in batch_cmds[0]
+        assert "--summary-out" in batch_cmds[0]
+
+        # Verify the 2 succeeded candidates downloaded local GLBs and the 1 failed candidate recorded error cleanly
+        ok_cands = [c for c in res["candidates"] if c["ok"]]
+        fail_cands = [c for c in res["candidates"] if not c["ok"]]
+        assert len(ok_cands) == 2 and len(fail_cands) == 1
+        for c in ok_cands:
+            assert Path(c["primary_glb"]).is_file()
+            assert Path(c["qa_sheet"]).is_file()
+    finally:
+        mgr.shutdown()
+
+
+def test_comfy3d_pin_verified_and_ui_tunnel_bootstrap_flags(patched_env, tmp_path):
+    cfg, backend, _fs = patched_env
+    img = tmp_path / "prop.png"
+    img.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+
+    # 1. Cold ComfyUI + default comfy3d_pin_verified=True -> passes --pin-verified (and --ui-tunnel when requested)
+    assert cfg.comfy3d_pin_verified is True
+    backend.comfy_doctor_stdout = json.dumps({"ok": False, "comfyui_alive": False, "packs": {}})
+    mgr = HubManager(cfg, backend, auto_reconcile=False)
+    try:
+        j1 = mgr.submit_comfy3d({
+            "prefix": "pinned",
+            "out_dir": str(tmp_path / "out1"),
+            "image": str(img),
+            "tier": "draft",
+            "ui_tunnel": True,
+        })
+        done1 = mgr.wait_job(j1["job_id"], timeout_s=10.0)
+        assert done1["state"] == "succeeded", done1
+        boot_cmds = [c for c in backend.launched_cmds if "bootstrap_comfy3d.py" in " ".join(c)]
+        assert len(boot_cmds) == 1
+        assert "--pin-verified" in boot_cmds[0]
+        assert "--ui-tunnel" in boot_cmds[0]
+        assert done1["result"].get("ui_tunnel_url") == "https://fake-ui.trycloudflare.com"
+
+        # 2. comfy3d_pin_verified=False -> omits --pin-verified
+        cfg.comfy3d_pin_verified = False
+        backend.launched_cmds.clear()
+        j2 = mgr.submit_comfy3d({
+            "prefix": "unpinned",
+            "out_dir": str(tmp_path / "out2"),
+            "image": str(img),
+            "tier": "draft",
+        })
+        done2 = mgr.wait_job(j2["job_id"], timeout_s=10.0)
+        assert done2["state"] == "succeeded", done2
+        boot_cmds2 = [c for c in backend.launched_cmds if "bootstrap_comfy3d.py" in " ".join(c)]
+        assert len(boot_cmds2) == 1
+        assert "--pin-verified" not in boot_cmds2[0]
+        assert "--ui-tunnel" not in boot_cmds2[0]
+    finally:
+        mgr.shutdown()

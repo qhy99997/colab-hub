@@ -29,6 +29,7 @@ for p in (COLAB_DIR, CLIENT_DIR):
 import bootstrap_comfy3d as boot  # noqa: E402
 import colab_job_runner as runner  # noqa: E402
 import comfy3d_client as client  # noqa: E402
+import image_hygiene as ih  # noqa: E402
 import workflow_composer as wc  # noqa: E402
 
 
@@ -813,7 +814,8 @@ class TestBootstrapAndStaticWorkflowsAndCLIs(unittest.TestCase):
     def test_bootstrap_packs_all_includes_refine1536(self) -> None:
         expanded = boot.expand_pack_names(["all"])
         self.assertIn("refine1536", expanded)
-        self.assertEqual(expanded, ["core", "ultratex", "refine", "refine1536", "multiview"])
+        self.assertIn("pixal3d", expanded)
+        self.assertEqual(expanded, ["core", "ultratex", "refine", "refine1536", "multiview", "pixal3d"])
 
         with tempfile.TemporaryDirectory() as td:
             status = boot.check_models_status(["all"], comfy_dir=Path(td))
@@ -989,6 +991,450 @@ class TestBootstrapAndStaticWorkflowsAndCLIs(unittest.TestCase):
         self.assertIn("Anti-loop rule", qa_out)
         self.assertIn("eyelashes/wispy hairs", qa_out)
         self.assertIn("decimate_mode=midpoint", qa_out)
+
+
+class TestRangeDownloadAndAlphaHygiene(unittest.TestCase):
+    def test_comfy3d_client_colab_download_range_chunking_and_retry(self) -> None:
+        import http.client
+
+        payload = bytes((i * 29) % 256 for i in range(2600))
+        seen_ranges: list[str | None] = []
+        failed_once = {"done": False}
+
+        class _FakeResp:
+            def __init__(self, body: bytes, status: int, headers: dict[str, str], fail: Exception | None = None):
+                self._body = body
+                self.status = status
+                self.headers = headers
+                self._fail = fail
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self) -> bytes:
+                if self._fail is not None:
+                    raise self._fail
+                return self._body
+
+        def _fake_open(req, timeout=180):
+            rng = req.get_header("Range")
+            seen_ranges.append(rng)
+            s_str, e_str = rng[6:].split("-", 1)
+            start, req_end = int(s_str), int(e_str)
+            end = min(req_end, len(payload) - 1)
+            if start == 1000 and not failed_once["done"]:
+                failed_once["done"] = True
+                return _FakeResp(
+                    b"",
+                    206,
+                    {"Content-Range": f"bytes {start}-{end}/{len(payload)}"},
+                    fail=http.client.IncompleteRead(b"x", 100),
+                )
+            return _FakeResp(
+                payload[start : end + 1],
+                206,
+                {"Content-Range": f"bytes {start}-{end}/{len(payload)}"},
+            )
+
+        with tempfile.TemporaryDirectory() as td:
+            dst = Path(td) / "out.glb"
+            with mock.patch.object(client.urllib.request, "urlopen", side_effect=_fake_open), mock.patch.object(
+                client.time, "sleep"
+            ):
+                nbytes = client.colab_download("https://colab.test", "tok", "content/out.glb", dst, chunk_size=1000)
+            self.assertEqual(nbytes, len(payload))
+            self.assertEqual(dst.read_bytes(), payload)
+            self.assertFalse(dst.with_name("out.glb.downloading").exists())
+            self.assertEqual(
+                seen_ranges,
+                ["bytes=0-999", "bytes=1000-1999", "bytes=1000-1999", "bytes=2000-2599"],
+            )
+
+            # Verify 200 OK fallback
+            dst200 = Path(td) / "plain.bin"
+            with mock.patch.object(
+                client.urllib.request,
+                "urlopen",
+                return_value=_FakeResp(b"hello200", 200, {"Content-Length": "8"}),
+            ):
+                n200 = client.colab_download("https://colab.test", "tok", "content/plain.bin", dst200, chunk_size=1000)
+            self.assertEqual(n200, 8)
+            self.assertEqual(dst200.read_bytes(), b"hello200")
+
+    def test_alpha_hygiene_sanitize_scipy_and_numpy_fallback_and_zero_ratio(self) -> None:
+        import numpy as np
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            arr = np.zeros((128, 128, 4), dtype=np.uint8)
+            # Stray ghost pixels in corners (alpha=5..18)
+            arr[0:4, 0:4] = [200, 200, 200, 10]
+            arr[124:128, 124:128] = [180, 180, 180, 20]
+            # Main opaque crimson foreground block (40x40 = 1600 px)
+            arr[40:80, 40:80] = [180, 20, 30, 255]
+            # Semi-transparent white-contaminated 2px fringe around main block (alpha=120, RGB=240,240,240)
+            arr[38:40, 40:80] = [240, 240, 240, 120]
+            arr[80:82, 40:80] = [240, 240, 240, 120]
+            # Tiny stray caption island (3x3 = 9 px < 1600 * 0.015 = 24 px)
+            arr[110:113, 55:58] = [10, 10, 10, 255]
+            # Transparent zone dirty RGB
+            arr[10:20, 10:20] = [250, 250, 250, 0]
+
+            src = td_path / "dirty.png"
+            Image.fromarray(arr, mode="RGBA").save(src)
+
+            for bk in ("scipy", "numpy"):
+                dst = td_path / f"clean_{bk}.png"
+                stats = ih.sanitize_transparent_png(src, dst, backend=bk)
+                self.assertEqual(stats["ghost_pixels_before"], 32)
+                self.assertEqual(stats["ghost_pixels_after"], 0)
+                self.assertEqual(stats["components_before"], 2)
+                self.assertEqual(stats["components_removed"], 1)
+                self.assertEqual(stats["components_after"], 1)
+                self.assertEqual(stats["bbox_before"], [0, 0, 128, 128])
+                self.assertEqual(stats["bbox_after"], [40, 38, 80, 82])
+
+                with Image.open(dst) as im:
+                    out = np.array(im.convert("RGBA"))
+                # Ghost and tiny island zeroed
+                self.assertEqual(int(out[1, 1, 3]), 0)
+                self.assertEqual(int(out[111, 56, 3]), 0)
+                # Transparent RGB zeroed
+                self.assertTrue((out[out[:, :, 3] == 0, :3] == 0).all())
+                # Edge fringe decontaminated to crimson foreground RGB
+                self.assertEqual(tuple(int(v) for v in out[39, 50, :3]), (180, 20, 30))
+                self.assertEqual(int(out[39, 50, 3]), 120)
+
+            # min_component_ratio=0.0 preserves tiny floating accessory
+            dst_keep = td_path / "clean_keep_small.png"
+            stats_keep = ih.sanitize_transparent_png(src, dst_keep, min_component_ratio=0.0)
+            self.assertEqual(stats_keep["components_removed"], 0)
+            self.assertEqual(stats_keep["components_after"], 2)
+
+    def test_inspect_turnaround_views_and_runner_hygiene_integration(self) -> None:
+        import numpy as np
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            # Build 4 views: front tall (80% height), right short (50% height -> >12% spread),
+            # back touching top edge (<4px), left with stray tiny island
+            views: dict[str, Path] = {}
+            specs = {
+                "front": (20, 10, 80, 90, False),
+                "right": (25, 25, 75, 75, False),
+                "back": (20, 1, 80, 80, False),
+                "left": (20, 10, 80, 90, True),
+            }
+            for name, (x0, y0, x1, y1, add_speck) in specs.items():
+                arr = np.zeros((100, 100, 4), dtype=np.uint8)
+                arr[y0:y1, x0:x1] = [120, 90, 80, 255]
+                if add_speck:
+                    arr[95:98, 48:51] = [20, 20, 20, 255]
+                p = td_path / f"{name}.png"
+                Image.fromarray(arr, mode="RGBA").save(p)
+                views[name] = p
+
+            insp = ih.inspect_turnaround_views(views)
+            joined = "\n".join(insp["warnings"])
+            self.assertIn("height inconsistency", joined)
+            self.assertIn("touches canvas border", joined)
+            self.assertIn("small isolated component", joined)
+
+            # Runner integration: alpha_hygiene="auto" cleans inputs and attaches report & warnings; "off" skips cleaning
+            with mock.patch.object(runner, "COMFY_INPUT", td_path):
+                comp_auto, _, _, use_alpha = runner.prepare_job_workflow({
+                    "geom": "pixal3d_multiview",
+                    "tex": "none",
+                    "image": "front.png",
+                    "extra_views": {"right": "right.png", "back": "back.png", "left": "left.png"},
+                    "alpha": "auto",
+                    "prefix": "hyg_test",
+                })
+                self.assertTrue(use_alpha)
+                self.assertTrue(comp_auto.effective_params["image"].endswith("_clean.png"))
+                self.assertIn("front", comp_auto.hygiene_report)
+                self.assertIn("turnaround_inspection", comp_auto.hygiene_report)
+                self.assertTrue(any("height inconsistency" in w for w in comp_auto.input_warnings))
+                # Left tiny island was cleaned before turnaround inspection
+                self.assertEqual(comp_auto.hygiene_report["left"]["components_removed"], 1)
+
+                comp_off, _, _, _ = runner.prepare_job_workflow({
+                    "geom": "trellis2",
+                    "tex": "none",
+                    "image": "front.png",
+                    "alpha": "auto",
+                    "alpha_hygiene": "off",
+                    "prefix": "hyg_off",
+                })
+                self.assertEqual(comp_off.effective_params["image"], "front.png")
+                self.assertEqual(comp_off.hygiene_report, {})
+
+
+class TestM3Pixal3DViewConventionMaterialPresetAndQAPanels(unittest.TestCase):
+    def test_single_image_pixal3d_graph_camera_angle_x_and_packs(self) -> None:
+        spec = wc.spec_from_dict({
+            "geom": "pixal3d",
+            "refine": "none",
+            "tex": "ultratex",
+            "image": "hero.png",
+            "mv_fov": 25.0,
+            "prefix": "p3d_single",
+        })
+        self.assertEqual(spec.effective_pad_factor(), 1.1)
+        composed = wc.compose_workflow(spec)
+        wf = composed.workflow
+        r = composed.node_roles
+        self.assertEqual(wc.validate_workflow_graph(wf), [])
+        self.assertEqual(composed.required_packs, ["core", "pixal3d", "ultratex"])
+
+        self.assertEqual(wf[r["geom_clip_vision"]]["inputs"]["clip_name"], "dino_v3_L_naf_fp32.safetensors")
+        self.assertEqual(wf[r["geom_unet"]]["inputs"]["unet_name"], "pixal3d_int8_convrot.safetensors")
+        self.assertEqual(wf[r["geom_attn"]]["inputs"]["attention"], "comfy kitchen attention")
+        cond = wf[r["geom_cond"]]
+        self.assertEqual(cond["class_type"], "Pixal3DConditioning")
+        self.assertEqual(cond["inputs"]["camera_angle_x"], 25.0)
+        self.assertNotIn("fov", cond["inputs"])
+        self.assertEqual(wf[r["crop_front"]]["inputs"]["pad_factor"], 1.1)
+
+        # Verify remesh_res=0 + faces>0 guardrail applies to single-image pixal3d too
+        with self.assertRaises(ValueError):
+            wc.spec_from_dict({"geom": "pixal3d", "tex": "none", "image": "hero.png", "remesh_res": 0, "faces": 20000})
+
+    def test_view_convention_three_modes_slot_mapping(self) -> None:
+        def _trace_img(wf: dict, link: list) -> str:
+            cur = wf[link[0]]
+            while cur["class_type"] != "LoadImage":
+                cur = wf[cur["inputs"]["images"][0]] if "images" in cur["inputs"] else wf[cur["inputs"]["image"][0]]
+            return cur["inputs"]["image"]
+
+        # 1. anatomical on geom=mesh swaps left <-> right for UltraTex viewer-orbit slots
+        comp_anat = wc.compose_workflow(wc.spec_from_dict({
+            "geom": "mesh",
+            "tex": "ultratex",
+            "mesh": "head.glb",
+            "image": "f.png",
+            "extra_views": {"left": "anat_left.png", "right": "anat_right.png", "back": "b.png"},
+            "view_convention": "anatomical",
+            "prefix": "vc_anat",
+        }))
+        utex_a = comp_anat.workflow[comp_anat.node_roles["ultratex_cond"]]["inputs"]
+        self.assertEqual(_trace_img(comp_anat.workflow, utex_a["extra_views.right"]), "anat_left.png")
+        self.assertEqual(_trace_img(comp_anat.workflow, utex_a["extra_views.left"]), "anat_right.png")
+        self.assertEqual(_trace_img(comp_anat.workflow, utex_a["extra_views.back"]), "b.png")
+
+        # 2. orbit on geom=pixal3d_multiview swaps left <-> right into Pixal3D, keeps direct into UltraTex
+        comp_orb = wc.compose_workflow(wc.spec_from_dict({
+            "geom": "pixal3d_multiview",
+            "tex": "ultratex",
+            "image": "f.png",
+            "extra_views": {"left": "orb_left.png", "right": "orb_right.png", "back": "b.png"},
+            "view_convention": "orbit",
+            "prefix": "vc_orb",
+        }))
+        p3d_o = comp_orb.workflow[comp_orb.node_roles["geom_cond"]]["inputs"]
+        utex_o = comp_orb.workflow[comp_orb.node_roles["ultratex_cond"]]["inputs"]
+        self.assertEqual(_trace_img(comp_orb.workflow, p3d_o["right"]), "orb_left.png")
+        self.assertEqual(_trace_img(comp_orb.workflow, p3d_o["left"]), "orb_right.png")
+        self.assertEqual(_trace_img(comp_orb.workflow, utex_o["extra_views.left"]), "orb_left.png")
+        self.assertEqual(_trace_img(comp_orb.workflow, utex_o["extra_views.right"]), "orb_right.png")
+
+    def test_material_preset_defaults_and_explicit_override_precedence(self) -> None:
+        skin = wc.spec_from_dict({
+            "geom": "trellis2",
+            "tex": "ultratex",
+            "image": "face.png",
+            "material_preset": "skin_matte",
+        })
+        self.assertEqual(skin.ultratex_mr_lora, 0.65)
+        self.assertEqual(skin.ao_strength, 0.45)
+        self.assertEqual(skin.ao_max_dist, 0.20)
+        self.assertEqual(skin.ao_samples, 64)
+        self.assertEqual(skin.crease_angle, 65.0)
+        self.assertIs(skin.remesh_qef, False)
+
+        # Explicit overrides win over material_preset
+        skin_override = wc.spec_from_dict({
+            "geom": "trellis2",
+            "tex": "ultratex",
+            "image": "face.png",
+            "material_preset": "skin_matte",
+            "ultratex_mr_lora": 0.82,
+            "remesh_qef": True,
+        })
+        self.assertEqual(skin_override.ultratex_mr_lora, 0.82)
+        self.assertIs(skin_override.remesh_qef, True)
+        self.assertEqual(skin_override.ao_strength, 0.45)
+
+        # hard_surface preset
+        armor = wc.spec_from_dict({
+            "geom": "trellis2",
+            "tex": "ultratex",
+            "image": "plate.png",
+            "material_preset": "hard_surface",
+        })
+        self.assertEqual(armor.ultratex_mr_lora, 1.0)
+        self.assertEqual(armor.ao_samples, 64)
+        self.assertEqual(armor.crease_angle, 35.0)
+        self.assertIs(armor.remesh_qef, True)
+
+    def test_character_sheet_bust_vs_fullbody_crop_and_qa_normal_panel(self) -> None:
+        # 1. Graph wiring for qa_normal_panel: True by default on standard, False on draft, overridable
+        comp_std = wc.compose_workflow(wc.spec_from_dict({"tier": "standard", "image": "a.png", "prefix": "std_n"}))
+        self.assertIn("save_preview_normal", comp_std.output_roles)
+        n_orbit = comp_std.workflow[comp_std.node_roles["preview_orbit_normal"]]["inputs"]
+        n_render = comp_std.workflow[comp_std.node_roles["preview_render_normal"]]["inputs"]
+        self.assertEqual(n_orbit["count"], 2)
+        self.assertEqual(n_orbit["yaw"], 35.0)
+        self.assertEqual(n_render["mode"], "world normal")
+
+        comp_draft = wc.compose_workflow(wc.spec_from_dict({"tier": "draft", "image": "a.png", "prefix": "dr_n"}))
+        self.assertNotIn("save_preview_normal", comp_draft.output_roles)
+
+        comp_off = wc.compose_workflow(wc.spec_from_dict({"tier": "standard", "image": "a.png", "qa_normal_panel": False}))
+        self.assertNotIn("save_preview_normal", comp_off.output_roles)
+
+        # 2. Stitch QA sheet: bust vs full-body framing + normal panel layout
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            bg = (72, 72, 82)
+
+            # Bust image: bbox width=600, height=700 -> aspect=1.17 < 1.8
+            # Top 24% (crown) is BLUE (20, 40, 230); middle face band y=0.25..0.75 is GREEN (20, 220, 40)
+            bust_sides, bust_isos, bust_normals = [], [], []
+            for idx in range(4):
+                im = Image.new("RGB", (1024, 1024), bg)
+                d = ImageDraw.Draw(im)
+                d.rectangle([212, 160, 812, 320], fill=(20, 40, 230))   # crown (y frac 0.0..0.23)
+                d.rectangle([212, 320, 812, 720], fill=(20, 220, 40))   # face / eyes / nose (y frac 0.23..0.80)
+                d.rectangle([260, 720, 764, 860], fill=(180, 140, 120)) # neck / collar
+                p = td_path / f"bust_side_{idx}.png"
+                im.save(p)
+                bust_sides.append(p)
+            for idx in range(2):
+                im = Image.new("RGB", (1024, 1024), bg)
+                ImageDraw.Draw(im).rectangle([250, 200, 770, 820], fill=(120, 150, 180))
+                p = td_path / f"bust_iso_{idx}.png"
+                im.save(p)
+                bust_isos.append(p)
+            for idx in range(2):
+                im = Image.new("RGB", (1024, 1024), bg)
+                ImageDraw.Draw(im).rectangle([300, 200, 720, 820], fill=(128, 128, 255))
+                p = td_path / f"bust_norm_{idx}.png"
+                im.save(p)
+                bust_normals.append(p)
+
+            # Bust character_sheet + 2 normal panels -> 11 panels in 4x3 grid (2048x1536)
+            bust_out = td_path / "qa_bust.png"
+            runner.stitch_qa_sheet(
+                bust_sides, bust_isos, bust_out, preview_preset="character_sheet", normal_paths=bust_normals
+            )
+            with Image.open(bust_out) as im:
+                self.assertEqual(im.size, (2048, 1536))
+                # Panel index 6 (col 2, row 1 -> x=1024..1536, y=512..1024) is "Bust Face Front": center must be GREEN, not BLUE
+                r6, g6, b6 = im.getpixel((1024 + 256, 512 + 256))
+                self.assertGreater(g6, 180)
+                self.assertLess(b6, 80)
+                # Panel index 8 (col 0, row 2 -> x=0..512, y=1024..1536) is "Eyes / Nose Detail": center must be GREEN
+                r8, g8, b8 = im.getpixel((256, 1024 + 256))
+                self.assertGreater(g8, 180)
+                # Panel index 9 (col 1, row 2 -> x=512..1024, y=1024..1536) is "Normal Front": center bluish normal
+                r9, g9, b9 = im.getpixel((512 + 256, 1024 + 256))
+                self.assertGreater(b9, 200)
+
+            # object_6view + 2 normal panels -> 8 panels in 4x2 grid (2048x1024)
+            obj_norm_out = td_path / "qa_obj_norm.png"
+            runner.stitch_qa_sheet(
+                bust_sides, bust_isos, obj_norm_out, preview_preset="object_6view", normal_paths=bust_normals
+            )
+            with Image.open(obj_norm_out) as im:
+                self.assertEqual(im.size, (2048, 1024))
+
+            # Full-body character_sheet: bbox width=240, height=780 -> aspect=3.25 >= 1.8
+            # Head (top 24%) is RED (230, 30, 30), body is GREY (140, 140, 140)
+            fb_sides = []
+            for idx in range(4):
+                im = Image.new("RGB", (1024, 1024), bg)
+                d = ImageDraw.Draw(im)
+                d.rectangle([420, 120, 604, 290], fill=(230, 30, 30))    # head (top 22%)
+                d.rectangle([392, 290, 632, 900], fill=(140, 140, 140)) # torso & legs
+                p = td_path / f"fb_side_{idx}.png"
+                im.save(p)
+                fb_sides.append(p)
+            fb_out = td_path / "qa_fb.png"
+            runner.stitch_qa_sheet(fb_sides, bust_isos, fb_out, preview_preset="character_sheet")
+            with Image.open(fb_out) as im:
+                self.assertEqual(im.size, (1536, 1536))
+                # Panel index 6 (col 0, row 2 -> x=0..512, y=1024..1536) is "Head/Face Front": center must be RED
+                rf, gf, bf = im.getpixel((256, 1024 + 256))
+                self.assertGreater(rf, 180)
+                self.assertLess(gf, 80)
+
+    def test_batch_compare_sheet_and_partial_failure_tolerance(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            out3d = td_path / "output" / "3d"
+            out3d.mkdir(parents=True)
+
+            # Create 2 succeeded candidate previews + 1 failed candidate
+            f1 = out3d / "cand1_front.png"
+            o1 = out3d / "cand1_oblique.png"
+            f2 = out3d / "cand2_front.png"
+            o2 = out3d / "cand2_oblique.png"
+            Image.new("RGB", (256, 256), (200, 60, 60)).save(f1)
+            Image.new("RGB", (256, 256), (180, 90, 60)).save(o1)
+            Image.new("RGB", (256, 256), (60, 120, 220)).save(f2)
+            Image.new("RGB", (256, 256), (80, 150, 220)).save(o2)
+
+            results = [
+                {
+                    "ok": True,
+                    "prefix": "asset_v01_s42",
+                    "seed": 42,
+                    "variant_label": "matte",
+                    "variant_overrides": {"ultratex_mr_lora": 0.65},
+                    "effective_params": {"seed": 42, "ultratex_mr_lora": 0.65, "geom": "mesh"},
+                    "elapsed_s": 31.2,
+                    "preview_front_remote": str(f1),
+                    "preview_oblique_remote": str(o1),
+                },
+                {
+                    "ok": False,
+                    "prefix": "asset_v02_s99",
+                    "seed": 99,
+                    "error": "Simulated OOM on candidate 2",
+                },
+                {
+                    "ok": True,
+                    "prefix": "asset_v03_s101",
+                    "seed": 101,
+                    "variant_label": "gloss",
+                    "variant_overrides": {"ultratex_mr_lora": 0.95},
+                    "effective_params": {"seed": 101, "ultratex_mr_lora": 0.95, "geom": "mesh"},
+                    "elapsed_s": 33.4,
+                    "preview_front_remote": str(f2),
+                    "preview_oblique_remote": str(o2),
+                },
+            ]
+
+            cmp_out = td_path / "compare_sheet.png"
+            stitched = runner.stitch_compare_sheet(results, cmp_out, comfy_dir=td_path, tile=256)
+            self.assertIsNotNone(stitched)
+            self.assertTrue(cmp_out.is_file())
+            with Image.open(cmp_out) as im:
+                # 2 succeeded candidates stacked vertically -> 1 column of 512px (+ 16px outer pad = 528px wide),
+                # 2 rows of (256 + 36) = 584px (+ 24px pad = 608px tall)
+                self.assertEqual(im.size, (528, 608))
+                # Candidate 1 front tile center should be red; candidate 2 front tile center should be blue
+                r1, g1, b1 = im.getpixel((8 + 128, 8 + 36 + 128))
+                self.assertGreater(r1, 180)
+                r2, g2, b2 = im.getpixel((8 + 128, 8 + 292 + 8 + 36 + 128))
+                self.assertGreater(b2, 180)
+
+            # All-failed batch returns None gracefully
+            self.assertIsNone(runner.stitch_compare_sheet([{"ok": False, "error": "boom"}], td_path / "none.png"))
 
 
 if __name__ == "__main__":

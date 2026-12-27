@@ -18,7 +18,7 @@ from typing import Any
 # Constants, Model Filenames & Presets
 # ---------------------------------------------------------------------------
 
-VALID_GEOMS = ("trellis2_draft", "trellis2", "pixal3d_multiview", "mesh")
+VALID_GEOMS = ("trellis2_draft", "trellis2", "pixal3d", "pixal3d_multiview", "mesh")
 VALID_REFINES = ("none", "1024", "1536")
 VALID_TEX = ("none", "voxel", "ultratex")
 VALID_PRESETS = ("hq", "balanced", "fast")
@@ -27,6 +27,27 @@ VALID_EXTRA_VIEWS = ("right", "back", "left", "top", "bottom")
 VALID_GRID_VIEWS = ("front", "right", "back", "left", "top", "bottom")
 VALID_POLES = ("top and bottom", "top", "bottom", "none")
 VALID_DECIMATE_MODES = ("qem", "midpoint")
+VALID_ALPHA_HYGIENE = ("auto", "off")
+VALID_VIEW_CONVENTIONS = ("auto", "anatomical", "orbit")
+VALID_MATERIAL_PRESETS = ("default", "skin_matte", "hard_surface")
+
+MATERIAL_PRESET_DEFAULTS: dict[str, dict[str, Any]] = {
+    "default": {},
+    "skin_matte": {
+        "ultratex_mr_lora": 0.65,
+        "ao_strength": 0.45,
+        "ao_max_dist": 0.20,
+        "ao_samples": 64,
+        "crease_angle": 65.0,
+        "remesh_qef": False,
+    },
+    "hard_surface": {
+        "ultratex_mr_lora": 1.0,
+        "ao_samples": 64,
+        "crease_angle": 35.0,
+        "remesh_qef": True,
+    },
+}
 
 MODEL_PACK_FILES: dict[str, list[tuple[str, str]]] = {
     "core": [
@@ -55,6 +76,10 @@ MODEL_PACK_FILES: dict[str, list[tuple[str, str]]] = {
     "multiview": [
         ("clip_vision", "dino_v3_L_naf_fp32.safetensors"),
         ("diffusion_models", "pixal3d_multiview_int8_convrot.safetensors"),
+    ],
+    "pixal3d": [
+        ("clip_vision", "dino_v3_L_naf_fp32.safetensors"),
+        ("diffusion_models", "pixal3d_int8_convrot.safetensors"),
     ],
 }
 
@@ -187,6 +212,7 @@ OUTPUT_ROLE_NAMES = (
     "save_preview_side",
     "save_preview_iso",
     "save_preview_closeup",
+    "save_preview_normal",
 )
 
 
@@ -202,8 +228,8 @@ PARAM_REGISTRY: list[dict[str, Any]] = [
         "default": "trellis2",
         "type": "str",
         "range_or_choices": list(VALID_GEOMS),
-        "when_to_tune": "Use 'pixal3d_multiview' for 4-view turnarounds, 'trellis2_draft' for 2.5s silhouette screening, 'mesh' to refine/retexture an existing GLB.",
-        "cost_hint": "trellis2_draft ~2.5s; trellis2 ~25-40s; pixal3d_multiview ~75s (lower peak VRAM).",
+        "when_to_tune": "Use 'pixal3d' for single-image pixel-aligned geometry, 'pixal3d_multiview' for 4-view turnarounds, 'trellis2_draft' for 2.5s silhouette screening, 'mesh' to refine/retexture an existing GLB.",
+        "cost_hint": "trellis2_draft ~2.5s; trellis2 ~25-40s; pixal3d ~45-60s; pixal3d_multiview ~75s (lower peak VRAM).",
     },
     {
         "name": "refine",
@@ -256,8 +282,35 @@ PARAM_REGISTRY: list[dict[str, Any]] = [
         "default": "object_6view",
         "type": "str",
         "range_or_choices": list(VALID_PREVIEW_PRESETS),
-        "when_to_tune": "Use 'character_sheet' for humanoids/faces to render 1024px views plus zoomed head/upper-body QA panels.",
+        "when_to_tune": "Use 'character_sheet' for humanoids/faces/busts to render 1024px views plus aspect-adaptive head/bust/eyes QA panels.",
         "cost_hint": "'character_sheet' adds ~2-4s preview rendering.",
+    },
+    {
+        "name": "qa_normal_panel",
+        "stage": "output",
+        "default": True,
+        "type": "bool",
+        "range_or_choices": [True, False],
+        "when_to_tune": "Renders 2 world-normal geometry views (Front + 35deg 3/4) into qa_sheet.png to expose pitting/faceting hidden by flat albedo preview shading. Enabled by default on non-draft jobs.",
+        "cost_hint": "Adds ~0.5-1.5s preview rendering.",
+    },
+    {
+        "name": "material_preset",
+        "stage": "texture",
+        "default": "default",
+        "type": "str",
+        "range_or_choices": list(VALID_MATERIAL_PRESETS),
+        "when_to_tune": "Use 'skin_matte' for organic faces/skin/fabric (mr_lora=0.65, ao_strength=0.45, ao_max_dist=0.20, ao_samples=64, crease_angle=65, remesh_qef=False) or 'hard_surface' for armor/weapons (mr_lora=1.0, ao_samples=64, crease_angle=35, remesh_qef=True). Explicit flags always override.",
+        "cost_hint": "Zero extra VRAM cost; ao_samples=64 adds ~1-2s.",
+    },
+    {
+        "name": "view_convention",
+        "stage": "preprocess",
+        "default": "auto",
+        "type": "str",
+        "range_or_choices": list(VALID_VIEW_CONVENTIONS),
+        "when_to_tune": "Controls left/right side view slot mapping. Keep 'auto' normally; pass 'anatomical' when reusing Pixal3D split views with '--geom mesh --tex ultratex' so left/right are swapped into UltraTex viewer-orbit slots without flipping azimuth.",
+        "cost_hint": "Zero runtime/VRAM cost.",
     },
     # Preprocessing
     {
@@ -304,6 +357,33 @@ PARAM_REGISTRY: list[dict[str, Any]] = [
         "range_or_choices": "5.0 - 60.0 deg",
         "when_to_tune": "Calibrated default 12.0 for orthographic 4-view character turnarounds (beat 15-20 deg in double-blind ablation); raise to 25-40 only for perspective photos. FREQUENT PITFALL: inspect left/right side profiles and remove stray far-side eyelashes or wispy hairs protruding into white background before running—Pixal3D visual hulls extrude them into brow visors/bone spurs.",
         "cost_hint": "Zero runtime/VRAM cost.",
+    },
+    {
+        "name": "alpha_hygiene",
+        "stage": "preprocess",
+        "default": "auto",
+        "type": "str",
+        "range_or_choices": list(VALID_ALPHA_HYGIENE),
+        "when_to_tune": "Automatically cleans transparent PNGs (zeros low-alpha ghost noise, drops tiny stray specks/text captions, and decontaminates semi-transparent edge fringes) whenever alpha_bypass is active. Set 'off' only to disable cleaning.",
+        "cost_hint": "Pure CPU (<0.3s at 2K), zero GPU VRAM.",
+    },
+    {
+        "name": "alpha_threshold",
+        "stage": "preprocess",
+        "default": 24,
+        "type": "int",
+        "range_or_choices": "1 - 249",
+        "when_to_tune": "Pixels with alpha < alpha_threshold are zeroed as ghost noise during Alpha Hygiene. Raise to 32-48 for noisy AI cutouts; lower to 8-16 for very soft translucent fringes.",
+        "cost_hint": "Zero GPU VRAM.",
+    },
+    {
+        "name": "alpha_min_component_ratio",
+        "stage": "preprocess",
+        "default": 0.015,
+        "type": "float",
+        "range_or_choices": "0.0 - 0.5",
+        "when_to_tune": "Drops isolated foreground islands smaller than largest_component * ratio (e.g. stray dust or 'FRONT VIEW' labels). Set 0.0 to preserve legitimate tiny floating accessories (earrings, runes).",
+        "cost_hint": "Zero GPU VRAM.",
     },
     # Geometry diffusion sampling
     {
@@ -665,9 +745,12 @@ def get_param_registry(stage: str | None = None) -> list[dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 ANTI_LOOP_POLICY = (
-    "Anti-loop rule: Do NOT burn retries rerolling the same seed/model. Allow at most 1 targeted parameter tweak "
-    "on the same model for a given defect; if it persists (or if the defect is structural), immediately fix the "
-    "input image, switch pipeline/model, or route geometry through local Blender cleanup."
+    "Anti-loop rule: Multi-seed geometry screening (`tier='draft'` with `seeds`) and fixed-mesh UltraTex "
+    "material/roughness parameter sweeps (`geom='mesh'` with `variants`) are recommended workflows. "
+    "However, when QA reveals an input-image structural defect (side-profile wisps/eyelashes causing brow spurs, "
+    "heavy shadows, misaligned 4-view proportions) or model boundary limit, do NOT blindly reroll seeds: allow at "
+    "most 1 targeted parameter tweak on the same model, then fix the 2D input, switch pipeline/model, or route "
+    "geometry through local Blender cleanup."
 )
 
 TROUBLESHOOTING_PLAYBOOK: list[dict[str, Any]] = [
@@ -880,6 +963,17 @@ def normalize_alpha_mode(mode: str | None) -> str:
     raise ValueError(f"Invalid alpha mode '{mode}'. Valid: auto, on/keep, off/birefnet")
 
 
+def normalize_alpha_hygiene(mode: str | None) -> str:
+    if not mode:
+        return "auto"
+    m = str(mode).strip().lower()
+    if m in ("auto", "on", "true", "1"):
+        return "auto"
+    if m in ("off", "false", "0"):
+        return "off"
+    raise ValueError(f"Invalid alpha_hygiene mode '{mode}'. Valid: {VALID_ALPHA_HYGIENE}")
+
+
 # ---------------------------------------------------------------------------
 # Declarative JobSpec & ComposedWorkflow
 # ---------------------------------------------------------------------------
@@ -908,13 +1002,18 @@ class JobSpec:
     keep_highpoly: bool = False
     export_maps: bool = False
     preview_preset: str = "object_6view"
+    qa_normal_panel: bool = True
 
     # Preprocessing
     bg_res: int = 1024
     crop_size: int = 1024
-    pad_factor: float | None = None  # None -> 1.05 (single-view) / 1.10 (pixal3d_multiview)
+    pad_factor: float | None = None  # None -> 1.05 (single-view) / 1.10 (pixal3d / pixal3d_multiview)
     grow_mask: int = 0
     mv_fov: float = 12.0
+    view_convention: str = "auto"
+    alpha_hygiene: str = "auto"
+    alpha_threshold: int = 24
+    alpha_min_component_ratio: float = 0.015
 
     # Geometry diffusion sampling
     geom_steps: tuple[int, int, int] = (10, 14, 10)
@@ -965,6 +1064,7 @@ class JobSpec:
     ultratex_fill_unseen: bool = True
     ultratex_albedo_lora: float = 1.0
     ultratex_mr_lora: float = 1.0
+    material_preset: str = "default"
 
     # Metadata & arbitrary node overrides
     tier: str | None = None
@@ -974,7 +1074,7 @@ class JobSpec:
     def effective_pad_factor(self) -> float:
         if self.pad_factor is not None:
             return float(self.pad_factor)
-        return 1.1 if self.geom == "pixal3d_multiview" else 1.05
+        return 1.1 if self.geom in ("pixal3d", "pixal3d_multiview") else 1.05
 
     def to_effective_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -993,6 +1093,8 @@ class ComposedWorkflow:
     node_roles: dict[str, str]
     effective_params: dict[str, Any]
     required_packs: list[str]
+    hygiene_report: dict[str, Any] = field(default_factory=dict)
+    input_warnings: list[str] = field(default_factory=list)
 
 
 def spec_from_dict(raw: dict[str, Any]) -> JobSpec:
@@ -1070,6 +1172,17 @@ def spec_from_dict(raw: dict[str, Any]) -> JobSpec:
         else:
             resolved.setdefault(pk, pv)
 
+    # Apply material_preset defaults (skin_matte / hard_surface) beneath any explicit user overrides
+    material_preset = str(data.get("material_preset") or resolved.get("material_preset") or "default").strip().lower()
+    if material_preset not in MATERIAL_PRESET_DEFAULTS:
+        raise ValueError(f"Unknown material_preset '{material_preset}'. Valid: {VALID_MATERIAL_PRESETS}")
+    for mk, mv in MATERIAL_PRESET_DEFAULTS[material_preset].items():
+        resolved[mk] = mv
+
+    # Default qa_normal_panel to True on non-draft jobs, False on draft screening jobs
+    is_draft = (resolved.get("geom") == "trellis2_draft") or (tier == "draft")
+    resolved.setdefault("qa_normal_panel", not is_draft)
+
     # Copy all remaining explicit fields from data
     extra_views = data.get("extra_views") or {}
     if isinstance(extra_views, str):
@@ -1102,11 +1215,16 @@ def spec_from_dict(raw: dict[str, Any]) -> JobSpec:
         keep_highpoly=_parse_bool(pick("keep_highpoly", False)),
         export_maps=_parse_bool(pick("export_maps", False)),
         preview_preset=str(pick("preview_preset", "object_6view")),
+        qa_normal_panel=_parse_bool(pick("qa_normal_panel", True)),
         bg_res=int(pick("bg_res", 1024)),
         crop_size=int(pick("crop_size", 1024)),
         pad_factor=float(data["pad_factor"]) if data.get("pad_factor") is not None else None,
         grow_mask=int(pick("grow_mask", 0)),
         mv_fov=float(pick("mv_fov", 12.0)),
+        view_convention=str(pick("view_convention", "auto")).strip().lower(),
+        alpha_hygiene=normalize_alpha_hygiene(pick("alpha_hygiene", "auto")),
+        alpha_threshold=int(pick("alpha_threshold", 24)),
+        alpha_min_component_ratio=float(pick("alpha_min_component_ratio", 0.015)),
         geom_steps=_parse_int_tuple(pick("geom_steps", preset_cfg["geom_steps"]), 3, "geom_steps"),  # type: ignore[arg-type]
         geom_cfg=float(pick("geom_cfg", 7.5)),
         geom_shift=float(pick("geom_shift", 5.0)),
@@ -1149,6 +1267,7 @@ def spec_from_dict(raw: dict[str, Any]) -> JobSpec:
         ultratex_fill_unseen=_parse_bool(pick("ultratex_fill_unseen", True)),
         ultratex_albedo_lora=float(pick("ultratex_albedo_lora", 1.0)),
         ultratex_mr_lora=float(pick("ultratex_mr_lora", 1.0)),
+        material_preset=material_preset,
         tier=tier,
         pipeline=pipeline,
         overrides=overrides,
@@ -1180,10 +1299,22 @@ def validate_spec(spec: JobSpec) -> None:
         raise ValueError(f"faces must be >= 0 (0 skips decimate), got {spec.faces}")
     if spec.decimate_mode not in VALID_DECIMATE_MODES:
         raise ValueError(f"Invalid decimate_mode '{spec.decimate_mode}'. Valid: {VALID_DECIMATE_MODES}")
+    if spec.view_convention not in VALID_VIEW_CONVENTIONS:
+        raise ValueError(f"Invalid view_convention '{spec.view_convention}'. Valid: {VALID_VIEW_CONVENTIONS}")
+    if spec.material_preset not in VALID_MATERIAL_PRESETS:
+        raise ValueError(f"Invalid material_preset '{spec.material_preset}'. Valid: {VALID_MATERIAL_PRESETS}")
+    if spec.alpha_hygiene not in VALID_ALPHA_HYGIENE:
+        raise ValueError(f"Invalid alpha_hygiene '{spec.alpha_hygiene}'. Valid: {VALID_ALPHA_HYGIENE}")
+    if not (1 <= spec.alpha_threshold <= 249):
+        raise ValueError(f"alpha_threshold must be in [1, 249], got {spec.alpha_threshold}")
+    if not (0.0 <= spec.alpha_min_component_ratio <= 1.0):
+        raise ValueError(
+            f"alpha_min_component_ratio must be in [0.0, 1.0], got {spec.alpha_min_component_ratio}"
+        )
     if (
         spec.remesh_res == 0
         and spec.faces > 0
-        and (spec.geom in ("trellis2", "pixal3d_multiview") or spec.refine != "none")
+        and (spec.geom in ("trellis2", "pixal3d", "pixal3d_multiview") or spec.refine != "none")
     ):
         raise ValueError(
             "Invalid mesh post-process combination: --remesh-res 0 with --faces > 0 on raw TRELLIS.2/Pixal3D/Direct3D-v3 "
@@ -1321,6 +1452,10 @@ def _compute_required_packs(spec: JobSpec) -> list[str]:
     packs: list[str] = []
     if spec.geom in ("trellis2_draft", "trellis2") or spec.tex == "voxel":
         packs.append("core")
+    if spec.geom == "pixal3d":
+        if "core" not in packs:
+            packs.append("core")  # shares TRELLIS.2 shape/texture VAEs & BiRefNet
+        packs.append("pixal3d")
     if spec.geom == "pixal3d_multiview":
         if "core" not in packs:
             packs.append("core")  # shares TRELLIS.2 shape VAE & BiRefNet
@@ -1405,6 +1540,8 @@ def compose_workflow(spec: JobSpec) -> ComposedWorkflow:
                 role="geom_attn",
             )
             cond_inputs: dict[str, Any] = {"clip_vision_model": [clip_id, 0], "fov": spec.mv_fov}
+            # Pixal3DMultiViewConditioning uses anatomical left/right; swap if caller explicitly supplied viewer-orbit views.
+            p3d_view_remap = {"left": "right", "right": "left"} if spec.view_convention == "orbit" else {}
             mv_views: dict[str, str | None] = {
                 "front": front_image,
                 "left": spec.extra_views.get("left"),
@@ -1414,6 +1551,7 @@ def compose_workflow(spec: JobSpec) -> ComposedWorkflow:
             for vname, vfile in mv_views.items():
                 if not vfile:
                     continue
+                target_slot = p3d_view_remap.get(vname, vname)
                 v_alpha = spec.extra_views_alpha.get(vname, spec.alpha_bypass)
                 v_load, v_mask = g.load_image_with_fg_mask(vname, vfile, v_alpha, spec.bg_res)
                 v_crop = g.add(
@@ -1427,10 +1565,46 @@ def compose_workflow(spec: JobSpec) -> ComposedWorkflow:
                         "grow_mask": spec.grow_mask,
                         "background": "#000000",
                     },
-                    role=f"crop_{vname}",
+                    role=f"crop_{target_slot}",
                 )
-                cond_inputs[vname] = [v_crop, 0]
+                cond_inputs[target_slot] = [v_crop, 0]
             cond_id = g.add("Pixal3DMultiViewConditioning", cond_inputs, role="geom_cond")
+        elif spec.geom == "pixal3d":
+            f_load, f_mask = g.load_image_with_fg_mask("front", front_image, spec.alpha_bypass, spec.bg_res)
+            f_crop = g.add(
+                "ImageCropToMask",
+                {
+                    "images": [f_load, 0],
+                    "masks": f_mask,
+                    "width": spec.crop_size,
+                    "height": spec.crop_size,
+                    "pad_factor": pad_factor,
+                    "grow_mask": spec.grow_mask,
+                    "background": "#000000",
+                },
+                role="crop_front",
+            )
+            clip_id = g.add("CLIPVisionLoader", {"clip_name": "dino_v3_L_naf_fp32.safetensors"}, role="geom_clip_vision")
+            unet_id = g.add(
+                "UNETLoader",
+                {"unet_name": "pixal3d_int8_convrot.safetensors", "weight_dtype": "default"},
+                role="geom_unet",
+            )
+            attn_id = g.add(
+                "ModelAttentionBackend",
+                {"model": [unet_id, 0], "attention": "comfy kitchen attention"},
+                role="geom_attn",
+            )
+            # Verified against ComfyUI nodes_trellis2.py (908b255d): Pixal3DConditioning input key is `camera_angle_x` (degrees).
+            cond_id = g.add(
+                "Pixal3DConditioning",
+                {
+                    "clip_vision_model": [clip_id, 0],
+                    "image": [f_crop, 0],
+                    "camera_angle_x": spec.mv_fov,
+                },
+                role="geom_cond",
+            )
         else:
             f_load, f_mask = g.load_image_with_fg_mask("front", front_image, spec.alpha_bypass, spec.bg_res)
             f_crop = g.add(
@@ -2045,11 +2219,16 @@ def compose_workflow(spec: JobSpec) -> ComposedWorkflow:
             }
             # Pixal3D uses anatomical object-side names (left=+90deg, right=270deg), whereas
             # UltraTex CreateCameraOrbit uses viewer-orbit names (right=+90deg, left=270deg).
-            utex_view_remap = (
-                {"left": "right", "right": "left"}
-                if spec.geom == "pixal3d_multiview"
-                else {}
-            )
+            if spec.view_convention == "anatomical":
+                utex_view_remap = {"left": "right", "right": "left"}
+            elif spec.view_convention == "orbit":
+                utex_view_remap = {}
+            else:  # auto: preserve backward-compatible swap only for pixal3d_multiview
+                utex_view_remap = (
+                    {"left": "right", "right": "left"}
+                    if spec.geom == "pixal3d_multiview"
+                    else {}
+                )
             for view_name, fname in valid_extra.items():
                 utex_slot = utex_view_remap.get(view_name, view_name)
                 v_alpha = spec.extra_views_alpha.get(view_name, spec.alpha_bypass)
@@ -2277,6 +2456,40 @@ def compose_workflow(spec: JobSpec) -> ComposedWorkflow:
             is_output=True,
         )
 
+    if spec.qa_normal_panel:
+        # Non-full sweep (yaw=35.0, count=2) renders Front (0deg) and 3/4 oblique (35deg) world-normal views.
+        normal_orbit = g.add(
+            "CreateCameraOrbit",
+            {
+                "camera_info": final_mesh_ref,
+                "count": 2,
+                "yaw": 35.0,
+                "pitch": 0.0,
+                "poles": "none",
+                "start_yaw": 0.0,
+                "start_pitch": 0.0,
+            },
+            role="preview_orbit_normal",
+        )
+        normal_render = g.add(
+            "RenderMesh",
+            {
+                "mesh": final_mesh_ref,
+                "mode": "world normal",
+                "width": preview_res,
+                "height": preview_res,
+                "background": "#484852",
+                "camera_info": [normal_orbit, 0],
+            },
+            role="preview_render_normal",
+        )
+        g.add(
+            "SaveImage",
+            {"images": [normal_render, 0], "filename_prefix": f"3d/{spec.prefix}_normal"},
+            role="save_preview_normal",
+            is_output=True,
+        )
+
     wf = g.nodes
     if spec.overrides:
         apply_overrides(wf, spec.overrides)
@@ -2467,10 +2680,11 @@ def add_composer_arguments(parser: argparse.ArgumentParser, require_prefix: bool
     parser.add_argument("--multiview", action="store_true", default=None, help="Route geometry via Pixal3D MultiView (preserves --tex/--refine)")
 
     # Declarative stage switches
-    parser.add_argument("--geom", choices=list(VALID_GEOMS), help="Geometry stage: trellis2_draft|trellis2|pixal3d_multiview|mesh")
+    parser.add_argument("--geom", choices=list(VALID_GEOMS), help="Geometry stage: trellis2_draft|trellis2|pixal3d|pixal3d_multiview|mesh")
     parser.add_argument("--refine", choices=list(VALID_REFINES), help="Direct3D-v3 1.1 refinement stage: none|1024|1536")
     parser.add_argument("--tex", choices=list(VALID_TEX), help="Texturing stage: none|voxel|ultratex")
     parser.add_argument("--preset", choices=list(VALID_PRESETS), help="Global step/view quality preset: hq|balanced|fast")
+    parser.add_argument("--material-preset", choices=list(VALID_MATERIAL_PRESETS), help="Material/surface preset: default|skin_matte|hard_surface")
 
     # Inputs & outputs
     parser.add_argument("--image", help="Front/primary reference image filename")
@@ -2485,13 +2699,18 @@ def add_composer_arguments(parser: argparse.ArgumentParser, require_prefix: bool
     parser.add_argument("--keep-highpoly", action="store_true", default=None, help="Also save the pre-decimation high-poly GLB")
     parser.add_argument("--export-maps", action="store_true", default=None, help="Also export standalone PNG maps (albedo/normal/roughness/metallic/ao)")
     parser.add_argument("--preview-preset", choices=list(VALID_PREVIEW_PRESETS), default=None)
+    parser.add_argument("--qa-normal-panel", type=str, choices=["true", "false"], default=None, help="Include 2 world-normal geometry panels (Front + 35deg) in qa_sheet.png (default true on non-draft)")
 
     # Preprocessing quality knobs
     parser.add_argument("--bg-res", type=int, help="BiRefNet-v2 background removal resolution (default 1024)")
     parser.add_argument("--crop-size", type=int, help="ImageCropToMask width/height (default 1024)")
-    parser.add_argument("--pad-factor", type=float, help="ImageCropToMask pad factor (default 1.05 single / 1.10 multiview)")
+    parser.add_argument("--pad-factor", type=float, help="ImageCropToMask pad factor (default 1.05 single / 1.10 pixal3d)")
     parser.add_argument("--grow-mask", type=int, help="ImageCropToMask mask dilation/erosion px (default 0)")
-    parser.add_argument("--mv-fov", type=float, help="Pixal3DMultiViewConditioning FOV degrees (default 12.0 for orthographic 4-view sheets)")
+    parser.add_argument("--mv-fov", type=float, help="Pixal3D / Pixal3DMultiView horizontal FOV degrees (default 12.0)")
+    parser.add_argument("--view-convention", choices=list(VALID_VIEW_CONVENTIONS), help="Side-view naming convention: auto|anatomical|orbit")
+    parser.add_argument("--alpha-hygiene", choices=list(VALID_ALPHA_HYGIENE), help="Transparent PNG alpha cleaning: auto (default) | off")
+    parser.add_argument("--alpha-threshold", type=int, help="Alpha threshold for clearing ghost noise pixels (default 24)")
+    parser.add_argument("--alpha-min-component-ratio", type=float, help="Min connected component area ratio vs largest island (default 0.015; 0.0 disables)")
 
     # Geometry & Refine diffusion knobs
     parser.add_argument("--geom-steps", help="Comma-separated geometry KSampler steps: struct,512,1024 (default 10,14,10)")
@@ -2562,6 +2781,7 @@ def namespace_to_spec_dict(args: argparse.Namespace) -> dict[str, Any]:
         "refine",
         "tex",
         "preset",
+        "material_preset",
         "image",
         "normal",
         "mesh",
@@ -2573,11 +2793,16 @@ def namespace_to_spec_dict(args: argparse.Namespace) -> dict[str, Any]:
         "keep_highpoly",
         "export_maps",
         "preview_preset",
+        "qa_normal_panel",
         "bg_res",
         "crop_size",
         "pad_factor",
         "grow_mask",
         "mv_fov",
+        "view_convention",
+        "alpha_hygiene",
+        "alpha_threshold",
+        "alpha_min_component_ratio",
         "geom_steps",
         "geom_cfg",
         "geom_shift",

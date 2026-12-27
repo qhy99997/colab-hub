@@ -32,6 +32,7 @@ _THIS_DIR = Path(__file__).resolve().parent
 if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
+import image_hygiene as ih  # noqa: E402
 import workflow_composer as wc  # noqa: E402
 
 COMFY_DIR = Path("/content/ComfyUI")
@@ -295,8 +296,12 @@ def stitch_qa_sheet(
     out_path: Path,
     preview_preset: str = "object_6view",
     closeup_paths: list[Path] | None = None,
+    normal_paths: list[Path] | None = None,
 ) -> str | None:
-    """Stitch labeled QA sheet (`object_6view` 6-panel or `character_sheet` 9-panel with zoomed head/upper-body panels)."""
+    """
+    Stitch labeled QA sheet (`object_6view` 6-panel or `character_sheet` 9-panel with aspect-adaptive
+    full-body/bust closeups), plus optional 2 world-normal geometry inspection panels (`normal_paths`).
+    """
     all_paths = [p for p in (side_paths + iso_paths) if p.exists()]
     if not all_paths:
         return None
@@ -321,19 +326,40 @@ def stitch_qa_sheet(
         with Image.open(front_src) as im:
             f_rgb = im.convert("RGB")
             f_bbox = _find_fg_bbox(f_rgb)
+            bw = max(1, f_bbox[2] - f_bbox[0])
+            bh = max(1, f_bbox[3] - f_bbox[1])
+            is_bust = (bh / bw) < 1.8
+
+        if is_bust:
+            # Bust / head-only framing: focus on facial features instead of cropping top-24% crown hair
+            panels.append((_crop_region_square(f_rgb, f_bbox, 0.20, 0.82, pad_frac=0.12, tile_size=tile), "Bust Face Front"))
+            with Image.open(three_quarter_src) as im:
+                q_rgb = im.convert("RGB")
+                q_bbox = _find_fg_bbox(q_rgb)
+                panels.append((_crop_region_square(q_rgb, q_bbox, 0.20, 0.82, pad_frac=0.12, tile_size=tile), "Bust Face 3/4"))
+            panels.append((_crop_region_square(f_rgb, f_bbox, 0.28, 0.68, pad_frac=0.08, tile_size=tile), "Eyes / Nose Detail"))
+        else:
             panels.append((_crop_region_square(f_rgb, f_bbox, 0.0, 0.24, pad_frac=0.18, tile_size=tile), "Head/Face Front"))
+            with Image.open(three_quarter_src) as im:
+                q_rgb = im.convert("RGB")
+                q_bbox = _find_fg_bbox(q_rgb)
+                panels.append((_crop_region_square(q_rgb, q_bbox, 0.0, 0.24, pad_frac=0.18, tile_size=tile), "Head/Face 3/4"))
+            with Image.open(upper_src) as im:
+                u_rgb = im.convert("RGB")
+                u_bbox = _find_fg_bbox(u_rgb)
+                panels.append((_crop_region_square(u_rgb, u_bbox, 0.14, 0.56, pad_frac=0.12, tile_size=tile), "Upper Body / Hands"))
 
-        with Image.open(three_quarter_src) as im:
-            q_rgb = im.convert("RGB")
-            q_bbox = _find_fg_bbox(q_rgb)
-            panels.append((_crop_region_square(q_rgb, q_bbox, 0.0, 0.24, pad_frac=0.18, tile_size=tile), "Head/Face 3/4"))
+    valid_normals = [p for p in (normal_paths or []) if p.exists()]
+    normal_labels = ["Normal Front", "Normal 3/4 (35deg)"]
+    for idx, p in enumerate(valid_normals):
+        lbl = normal_labels[idx] if idx < len(normal_labels) else f"Normal {idx + 1}"
+        with Image.open(p) as im:
+            rgb = im.convert("RGB")
+            if rgb.size != (tile, tile):
+                rgb = rgb.resize((tile, tile), Image.Resampling.LANCZOS)
+            panels.append((rgb, lbl))
 
-        with Image.open(upper_src) as im:
-            u_rgb = im.convert("RGB")
-            u_bbox = _find_fg_bbox(u_rgb)
-            panels.append((_crop_region_square(u_rgb, u_bbox, 0.14, 0.56, pad_frac=0.12, tile_size=tile), "Upper Body / Hands"))
-
-    cols = 3 if len(panels) >= 6 else 2
+    cols = 4 if len(panels) in (8, 11, 12) else (3 if len(panels) >= 6 else 2)
     rows = (len(panels) + cols - 1) // cols
     sheet = Image.new("RGB", (cols * tile, rows * tile), (24, 24, 28))
     draw = ImageDraw.Draw(sheet)
@@ -417,6 +443,7 @@ def collect_outputs_by_role(
     side_imgs = sorted(files_for_node(output_roles.get("save_preview_side"), "images"))
     iso_imgs = sorted(files_for_node(output_roles.get("save_preview_iso"), "images"))
     closeup_imgs = sorted(files_for_node(output_roles.get("save_preview_closeup"), "images"))
+    normal_imgs = sorted(files_for_node(output_roles.get("save_preview_normal"), "images"))
 
     # Fallback preview discovery for untagged external workflows
     if not side_imgs and not iso_imgs:
@@ -429,11 +456,14 @@ def collect_outputs_by_role(
                     iso_imgs.append(p)
                 elif "_closeup_" in item["filename"]:
                     closeup_imgs.append(p)
+                elif "_normal_" in item["filename"]:
+                    normal_imgs.append(p)
                 else:
                     side_imgs.append(p)
         side_imgs.sort()
         iso_imgs.sort()
         closeup_imgs.sort()
+        normal_imgs.sort()
 
     return {
         "primary_glb": primary_glb,
@@ -443,12 +473,64 @@ def collect_outputs_by_role(
         "side_imgs": side_imgs,
         "iso_imgs": iso_imgs,
         "closeup_imgs": closeup_imgs,
+        "normal_imgs": normal_imgs,
     }
+
+
+def _peek_hygiene_options(job: dict[str, Any]) -> tuple[str, int, float]:
+    """Extract alpha hygiene settings respecting params_json < explicit job fields precedence."""
+    base: dict[str, Any] = {}
+    pj = job.get("params_json")
+    if isinstance(pj, dict):
+        base.update(pj)
+    elif isinstance(pj, str) and pj.strip():
+        p = Path(pj)
+        if p.exists() and p.is_file():
+            base.update(json.loads(p.read_text(encoding="utf-8")))
+        else:
+            base.update(json.loads(pj))
+
+    def _pick(key: str, default: Any) -> Any:
+        if key in job and job[key] is not None:
+            return job[key]
+        if key in base and base[key] is not None:
+            return base[key]
+        return default
+
+    mode = wc.normalize_alpha_hygiene(_pick("alpha_hygiene", "auto"))
+    threshold = int(_pick("alpha_threshold", 24))
+    min_ratio = float(_pick("alpha_min_component_ratio", 0.015))
+    return mode, threshold, min_ratio
+
+
+def _sanitize_input_png_if_needed(
+    filename: str | None,
+    use_alpha: bool,
+    hygiene_mode: str,
+    alpha_threshold: int,
+    min_component_ratio: float,
+) -> tuple[str | None, dict[str, Any] | None]:
+    if not filename or not use_alpha or hygiene_mode == "off":
+        return filename, None
+    src = COMFY_INPUT / filename
+    if not src.exists() or src.suffix.lower() != ".png":
+        return filename, None
+    clean_name = f"{src.stem}_clean.png"
+    dst = COMFY_INPUT / clean_name
+    stats = ih.sanitize_transparent_png(
+        src,
+        dst,
+        alpha_threshold=alpha_threshold,
+        min_component_ratio=min_component_ratio,
+        decontaminate=True,
+    )
+    return clean_name, stats
 
 
 def prepare_job_workflow(args_dict: dict[str, Any]) -> tuple[wc.ComposedWorkflow, str, str, bool]:
     """
-    Resolve split-2x2, auto-reassembly, per-view alpha detection, and compose (or load external) workflow.
+    Resolve split-2x2, auto-reassembly, per-view alpha detection, Alpha Hygiene cleaning,
+    turnaround preflight inspection, and compose (or load external) workflow.
     Returns `(composed, prefix, preview_preset, alpha_bypass)`.
     """
     job = dict(args_dict)
@@ -468,6 +550,10 @@ def prepare_job_workflow(args_dict: dict[str, Any]) -> tuple[wc.ComposedWorkflow
         composed = wc.load_external_workflow(workflow_json, overrides=overrides, prefix=prefix)
         preview_preset = str(job.get("preview_preset") or "object_6view")
         return composed, prefix, preview_preset, False
+
+    hygiene_mode, alpha_threshold, alpha_min_ratio = _peek_hygiene_options(job)
+    hygiene_report: dict[str, Any] = {}
+    input_warnings: list[str] = []
 
     # Optional server-side 2x2 turnaround grid auto-splitting
     if job.get("split_2x2"):
@@ -501,19 +587,72 @@ def prepare_job_workflow(args_dict: dict[str, Any]) -> tuple[wc.ComposedWorkflow
     use_alpha = _resolve_alpha_flag(alpha_mode, primary_img_path)
     job["alpha_bypass"] = use_alpha
 
+    # Apply Alpha Hygiene to primary transparent PNG before ComfyUI ingestion
+    if img_name and use_alpha and hygiene_mode != "off":
+        clean_name, stats = _sanitize_input_png_if_needed(
+            img_name, True, hygiene_mode, alpha_threshold, alpha_min_ratio
+        )
+        if clean_name and stats is not None:
+            job["image"] = clean_name
+            hygiene_report["front"] = stats
+    elif not img_name and normal_name and use_alpha and hygiene_mode != "off":
+        clean_name, stats = _sanitize_input_png_if_needed(
+            normal_name, True, hygiene_mode, alpha_threshold, alpha_min_ratio
+        )
+        if clean_name and stats is not None:
+            job["normal"] = clean_name
+            hygiene_report["normal"] = stats
+
     extra_views = job.get("extra_views") or {}
     if isinstance(extra_views, str):
         extra_views = json.loads(extra_views) if extra_views.strip() else {}
+    else:
+        extra_views = dict(extra_views)
     for ev_name in extra_views.values():
         _auto_reassemble_if_needed(ev_name)
-    job["extra_views_alpha"] = {
-        k: _resolve_alpha_flag(alpha_mode, COMFY_INPUT / v)
-        for k, v in extra_views.items()
-        if v
-    }
+
+    extra_views_alpha: dict[str, bool] = {}
+    for k, v in list(extra_views.items()):
+        if not v:
+            continue
+        ev_alpha = _resolve_alpha_flag(alpha_mode, COMFY_INPUT / v)
+        extra_views_alpha[k] = ev_alpha
+        if ev_alpha and hygiene_mode != "off":
+            clean_ev, ev_stats = _sanitize_input_png_if_needed(
+                v, True, hygiene_mode, alpha_threshold, alpha_min_ratio
+            )
+            if clean_ev and ev_stats is not None:
+                extra_views[k] = clean_ev
+                hygiene_report[k] = ev_stats
+
+    job["extra_views"] = extra_views
+    job["extra_views_alpha"] = extra_views_alpha
+
+    # Preflight turnaround inspection when multiple views are present
+    if extra_views:
+        inspect_map: dict[str, Path] = {}
+        if job.get("image"):
+            p_front = COMFY_INPUT / str(job["image"])
+            if p_front.exists():
+                inspect_map["front"] = p_front
+        for k, v in extra_views.items():
+            if v:
+                pv = COMFY_INPUT / str(v)
+                if pv.exists():
+                    inspect_map[k] = pv
+        if len(inspect_map) >= 2:
+            insp = ih.inspect_turnaround_views(
+                inspect_map,
+                alpha_threshold=alpha_threshold,
+                min_component_ratio=alpha_min_ratio,
+            )
+            hygiene_report["turnaround_inspection"] = insp
+            input_warnings.extend(insp.get("warnings") or [])
 
     spec = wc.spec_from_dict(job)
     composed = wc.compose_workflow(spec)
+    composed.hygiene_report = hygiene_report
+    composed.input_warnings = input_warnings
     return composed, spec.prefix, spec.preview_preset, use_alpha
 
 
@@ -534,6 +673,7 @@ def run_single_job(args_dict: dict[str, Any], comfy_url: str) -> dict[str, Any]:
         qa_sheet_path,
         preview_preset=preview_preset,
         closeup_paths=collected["closeup_imgs"],
+        normal_paths=collected["normal_imgs"],
     )
 
     mesh_metrics = inspect_glb_fast(primary_glb) if (primary_glb and primary_glb.exists()) else {}
@@ -568,9 +708,17 @@ def run_single_job(args_dict: dict[str, Any], comfy_url: str) -> dict[str, Any]:
         "all_glbs_remote": [rel_content(p) for p in all_glbs],
         "maps_remote": {k: rel_content(v) for k, v in maps.items()},
         "qa_sheet_remote": rel_content(Path(qa_sheet)) if qa_sheet else None,
+        "preview_front_remote": rel_content(collected["side_imgs"][0]) if collected["side_imgs"] else None,
+        "preview_oblique_remote": (
+            rel_content(collected["iso_imgs"][0])
+            if collected["iso_imgs"]
+            else (rel_content(collected["side_imgs"][1]) if len(collected["side_imgs"]) > 1 else None)
+        ),
         "output_roles": composed.output_roles,
         "required_packs": composed.required_packs,
         "effective_params": eff,
+        "alpha_hygiene": composed.hygiene_report,
+        "input_warnings": composed.input_warnings,
         "metrics": mesh_metrics,
     }
     manifest_path = COMFY_OUTPUT_3D / f"{prefix}_manifest.json"
@@ -578,6 +726,159 @@ def run_single_job(args_dict: dict[str, Any], comfy_url: str) -> dict[str, Any]:
     manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     manifest["manifest_remote"] = rel_content(manifest_path)
     return manifest
+
+
+def _resolve_remote_output_path(remote_rel: str | None, comfy_dir: Path = COMFY_DIR) -> Path | None:
+    if not remote_rel:
+        return None
+    p = Path(remote_rel)
+    if p.is_absolute() and p.exists():
+        return p
+    abs_root = Path("/") / str(remote_rel).lstrip("/")
+    if abs_root.exists():
+        return abs_root
+    # Strip leading `content/ComfyUI/` prefix when running locally against a temp comfy_dir
+    rel_str = str(remote_rel).lstrip("/")
+    marker = "ComfyUI/"
+    if marker in rel_str:
+        sub = rel_str.split(marker, 1)[1]
+        cand = comfy_dir / sub
+        if cand.exists():
+            return cand
+    cand2 = comfy_dir / rel_str
+    return cand2 if cand2.exists() else None
+
+
+def _extract_candidate_preview_pair(
+    res: dict[str, Any],
+    tile: int,
+    comfy_dir: Path = COMFY_DIR,
+) -> tuple[Image.Image, Image.Image] | None:
+    """Load (front, oblique) preview images for a succeeded candidate, falling back to qa_sheet tiles."""
+    front_p = _resolve_remote_output_path(res.get("preview_front_remote"), comfy_dir)
+    oblique_p = _resolve_remote_output_path(res.get("preview_oblique_remote"), comfy_dir)
+
+    front_im: Image.Image | None = None
+    oblique_im: Image.Image | None = None
+
+    if front_p is not None:
+        with Image.open(front_p) as im:
+            front_im = im.convert("RGB").resize((tile, tile), Image.Resampling.LANCZOS)
+    if oblique_p is not None:
+        with Image.open(oblique_p) as im:
+            oblique_im = im.convert("RGB").resize((tile, tile), Image.Resampling.LANCZOS)
+
+    if front_im is None or oblique_im is None:
+        qa_p = _resolve_remote_output_path(res.get("qa_sheet_remote"), comfy_dir)
+        if qa_p is not None:
+            with Image.open(qa_p) as qa:
+                rgb_qa = qa.convert("RGB")
+                qw, qh = rgb_qa.size
+                if front_im is None:
+                    crop_f = rgb_qa.crop((0, 0, min(512, qw), min(512, qh)))
+                    front_im = crop_f.resize((tile, tile), Image.Resampling.LANCZOS)
+                if oblique_im is None:
+                    # Prefer Iso-Front tile (col 1, row 1 in 3x2 or col 0, row 1 in 4x2) or Right tile
+                    if qw >= 1024 and qh >= 1024:
+                        crop_o = rgb_qa.crop((512, 512, min(1024, qw), min(1024, qh)))
+                    elif qw >= 1024:
+                        crop_o = rgb_qa.crop((512, 0, min(1024, qw), min(512, qh)))
+                    else:
+                        crop_o = rgb_qa
+                    oblique_im = crop_o.resize((tile, tile), Image.Resampling.LANCZOS)
+
+    if front_im is None and oblique_im is None:
+        return None
+    if front_im is None:
+        front_im = oblique_im.copy()  # type: ignore[union-attr]
+    if oblique_im is None:
+        oblique_im = front_im.copy()
+    return front_im, oblique_im
+
+
+def stitch_compare_sheet(
+    results: list[dict[str, Any]],
+    out_path: Path,
+    *,
+    comfy_dir: Path = COMFY_DIR,
+    tile: int = 512,
+    diff_keys: list[str] | None = None,
+) -> str | None:
+    """
+    Stitch a multi-candidate comparison grid (`compare_sheet.png`) combining each succeeded candidate's
+    Front + Oblique previews with its candidate number, seed, and varying parameters.
+    Tolerates partial batch failures gracefully; returns None only if no candidate produced preview images.
+    """
+    cards: list[tuple[int, dict[str, Any], Image.Image, Image.Image]] = []
+    for idx, r in enumerate(results):
+        if not r.get("ok"):
+            continue
+        pair = _extract_candidate_preview_pair(r, tile=tile, comfy_dir=comfy_dir)
+        if pair is not None:
+            cards.append((idx + 1, r, pair[0], pair[1]))
+
+    if not cards:
+        return None
+
+    # Automatically detect keys that vary across succeeded candidates (excluding prefix/seed/image)
+    if diff_keys is None:
+        ignore = {"prefix", "seed", "image", "extra_views", "extra_views_alpha", "overrides"}
+        key_values: dict[str, set[str]] = {}
+        for _, r, _, _ in cards:
+            eff = r.get("effective_params") or {}
+            overrides_map = r.get("variant_overrides") or {}
+            merged = {**eff, **overrides_map}
+            for k, v in merged.items():
+                if k in ignore:
+                    continue
+                key_values.setdefault(k, set()).add(json.dumps(v, sort_keys=True, ensure_ascii=False))
+        diff_keys = sorted(k for k, vals in key_values.items() if len(vals) > 1)
+
+    header_h = 36
+    card_w = tile * 2
+    card_h = tile + header_h
+    pad = 8
+    cols = 2 if len(cards) > 4 else 1
+    rows = (len(cards) + cols - 1) // cols
+
+    sheet_w = cols * card_w + (cols + 1) * pad
+    sheet_h = rows * card_h + (rows + 1) * pad
+    sheet = Image.new("RGB", (sheet_w, sheet_h), (20, 20, 24))
+    draw = ImageDraw.Draw(sheet)
+
+    for c_idx, (cand_num, r, front_im, oblique_im) in enumerate(cards):
+        col = c_idx % cols
+        row = c_idx // cols
+        x0 = pad + col * (card_w + pad)
+        y0 = pad + row * (card_h + pad)
+
+        eff = r.get("effective_params") or {}
+        seed_val = r.get("seed", eff.get("seed"))
+        parts = [f"#{cand_num}", f"seed={seed_val}"]
+        v_label = r.get("variant_label")
+        if v_label:
+            parts.append(str(v_label))
+        for dk in diff_keys[:5]:
+            val = (r.get("variant_overrides") or {}).get(dk, eff.get(dk))
+            if val is not None:
+                parts.append(f"{dk}={val}")
+        elapsed = r.get("elapsed_s")
+        if elapsed is not None:
+            parts.append(f"{elapsed}s")
+        header_txt = " | ".join(parts)
+
+        draw.rectangle([x0, y0, x0 + card_w - 1, y0 + header_h - 1], fill=(12, 12, 16))
+        draw.text((x0 + 10, y0 + 11), header_txt, fill=(242, 242, 245))
+        sheet.paste(front_im, (x0, y0 + header_h))
+        sheet.paste(oblique_im, (x0 + tile, y0 + header_h))
+        draw.rectangle([x0 + 6, y0 + header_h + 6, x0 + 76, y0 + header_h + 26], fill=(0, 0, 0))
+        draw.text((x0 + 12, y0 + header_h + 10), "Front", fill=(230, 230, 230))
+        draw.rectangle([x0 + tile + 6, y0 + header_h + 6, x0 + tile + 96, y0 + header_h + 26], fill=(0, 0, 0))
+        draw.text((x0 + tile + 12, y0 + header_h + 10), "Oblique", fill=(230, 230, 230))
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    sheet.save(out_path, format="PNG")
+    return str(out_path)
 
 
 def main() -> None:
@@ -607,6 +908,8 @@ def main() -> None:
 
     p_batch = sub.add_parser("batch", help="Run multiple jobs from a JSON manifest file")
     p_batch.add_argument("--manifest", required=True, help="Path to JSON file containing a list of job dicts")
+    p_batch.add_argument("--compare-out", default=None, help="Optional PNG output path for stitched multi-candidate compare_sheet.png")
+    p_batch.add_argument("--summary-out", default=None, help="Optional JSON output path for batch_manifest.json")
 
     args = parser.parse_args()
 
@@ -641,17 +944,52 @@ def main() -> None:
         jobs = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
         results = []
         for idx, job in enumerate(jobs):
+            job_copy = dict(job)
+            variant_overrides = job_copy.pop("variant_overrides", None)
+            variant_label = job_copy.pop("variant_label", None)
+            variant_index = job_copy.pop("variant_index", idx + 1)
             try:
-                results.append(run_single_job(job, args.comfy_url))
+                res = run_single_job(job_copy, args.comfy_url)
+                res["variant_index"] = variant_index
+                if variant_label:
+                    res["variant_label"] = variant_label
+                if variant_overrides:
+                    res["variant_overrides"] = variant_overrides
+                results.append(res)
             except Exception as e:
-                results.append({"ok": False, "index": idx, "prefix": job.get("prefix"), "error": str(e)})
-        summary = {
+                results.append({
+                    "ok": False,
+                    "index": idx,
+                    "variant_index": variant_index,
+                    "variant_label": variant_label,
+                    "variant_overrides": variant_overrides,
+                    "prefix": job_copy.get("prefix"),
+                    "seed": job_copy.get("seed"),
+                    "error": str(e),
+                })
+
+        compare_remote: str | None = None
+        if args.compare_out:
+            compare_path = Path(args.compare_out)
+            stitched = stitch_compare_sheet(results, compare_path)
+            if stitched:
+                compare_remote = str(Path(stitched)).lstrip("/")
+
+        succeeded = sum(1 for r in results if r.get("ok"))
+        failed = sum(1 for r in results if not r.get("ok"))
+        summary: dict[str, Any] = {
             "ok": all(r.get("ok") for r in results),
             "total": len(results),
-            "succeeded": sum(1 for r in results if r.get("ok")),
-            "failed": sum(1 for r in results if not r.get("ok")),
+            "succeeded": succeeded,
+            "failed": failed,
+            "compare_sheet_remote": compare_remote,
             "results": results,
         }
+        if args.summary_out:
+            sum_path = Path(args.summary_out)
+            sum_path.parent.mkdir(parents=True, exist_ok=True)
+            summary["batch_manifest_remote"] = str(sum_path).lstrip("/")
+            sum_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
         print(json.dumps(summary, indent=2))
 
 

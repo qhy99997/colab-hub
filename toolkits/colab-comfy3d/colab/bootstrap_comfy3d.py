@@ -8,7 +8,8 @@ Supported model packs (all ungated via Comfy-Org on Hugging Face):
   - refine:     Direct3D-v3 1.1 (512 & 1024 INT8 ConvRot) + DINOv3-H (~4.8 GB)
   - refine1536: Direct3D-v3 1.1 1536 INT8 ConvRot (+1.6 GB)
   - multiview:  Pixal3D MultiView INT8 ConvRot + DINOv3-L NAF (~6.8 GB; shares TRELLIS.2 VAEs)
-  - all:        core + ultratex + refine + refine1536 + multiview (~35.1 GB)
+  - pixal3d:    Pixal3D Single-Image INT8 ConvRot + DINOv3-L NAF (~6.8 GB; shares TRELLIS.2 VAEs)
+  - all:        core + ultratex + refine + refine1536 + multiview + pixal3d (~40.7 GB)
 
 Usage inside Colab:
     python3 bootstrap_comfy3d.py --packs core,ultratex,refine,multiview --port 8188
@@ -64,9 +65,13 @@ MODEL_PACKS: dict[str, list[tuple[str, str, str]]] = {
         ("Comfy-Org/Pixal3D", "clip_vision/dino_v3_L_naf_fp32.safetensors", "clip_vision"),
         ("Comfy-Org/Pixal3D", "diffusion_models/pixal3d_multiview_int8_convrot.safetensors", "diffusion_models"),
     ],
+    "pixal3d": [
+        ("Comfy-Org/Pixal3D", "clip_vision/dino_v3_L_naf_fp32.safetensors", "clip_vision"),
+        ("Comfy-Org/Pixal3D", "diffusion_models/pixal3d_int8_convrot.safetensors", "diffusion_models"),
+    ],
 }
 
-ALL_PACK_ORDER = ["core", "ultratex", "refine", "refine1536", "multiview"]
+ALL_PACK_ORDER = ["core", "ultratex", "refine", "refine1536", "multiview", "pixal3d"]
 
 
 def expand_pack_names(pack_names: list[str]) -> list[str]:
@@ -275,7 +280,7 @@ def main() -> None:
     parser.add_argument(
         "--packs",
         default="core,ultratex,refine",
-        help="Comma-separated model packs: core,ultratex,refine,refine1536,multiview,all",
+        help="Comma-separated model packs: core,ultratex,refine,refine1536,multiview,pixal3d,all",
     )
     parser.add_argument("--port", type=int, default=8188)
     parser.add_argument("--workers", type=int, default=4, help="Parallel HuggingFace download threads")
