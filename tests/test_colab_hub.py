@@ -16,7 +16,7 @@ from typing import Any
 
 import pytest
 
-from colab_hub import cli, comfy3d_adapter, remote_runner, sfx_adapter, transport
+from colab_hub import cli, comfy3d_adapter, remote_runner, rig_adapter, sfx_adapter, transport
 from colab_hub.backend import ExecResult, RemoteRuntime
 from colab_hub.client import HubClient, HubClientError
 from colab_hub.config import HubConfig, normalize_accelerator, variant_for_accelerator
@@ -92,6 +92,8 @@ class FakeColabBackend:
         self.job_delay_s: float = 0.05
         self.comfy_doctor_stdout: str = ""
         self.sfx_doctor_stdout: str = ""
+        self.rig_doctor_stdout: str = ""
+        self.launched_specs: list[dict[str, Any]] = []
         self.simulate_batch_fail_index: int | None = None
         self.simulate_oom_stall: bool = False
         self.simulate_cancel_exit_neg15: bool = False
@@ -194,6 +196,20 @@ class FakeColabBackend:
             )
             return ExecResult(ok=True, stdout=stdout, elapsed_s=0.01)
 
+        if "rig_job_runner.py', 'doctor'" in code:
+            stdout = self.rig_doctor_stdout or json.dumps(
+                {
+                    "ok": True,
+                    "ready": True,
+                    "deps_ready": True,
+                    "weights_ready": True,
+                    "attention_backend": "sdpa_shim",
+                    "supported_cls": ["articulation", "vroid"],
+                },
+                indent=2,
+            )
+            return ExecResult(ok=True, stdout=stdout, elapsed_s=0.01)
+
         if "PID_ALIVE=" in code:
             return ExecResult(ok=True, stdout="PID_ALIVE=0\n", elapsed_s=0.01)
 
@@ -213,6 +229,7 @@ class FakeColabBackend:
             job_id = spec["job_id"]
             cmd = spec["cmd"]
             self.launched_cmds.append(list(cmd))
+            self.launched_specs.append(dict(spec))
 
             def _sim_worker() -> None:
                 self.exec_order.append(f"start:{job_id}")
@@ -318,6 +335,63 @@ class FakeColabBackend:
                             "effective_params": {"geom": "trellis2"},
                         }
                     ).encode("utf-8")
+                elif "bootstrap_rig.py" in " ".join(cmd):
+                    stdout_extra = json.dumps({"ok": True, "actions": ["installed_core_rig_deps"]}) + "\n"
+                elif "rig_job_runner.py" in " ".join(cmd) and "run" in cmd:
+                    out_dir_abs = cmd[cmd.index("--out-dir") + 1].lstrip("/")
+                    pref = cmd[cmd.index("--prefix") + 1]
+                    mode = cmd[cmd.index("--mode") + 1] if "--mode" in cmd else "full"
+                    skel_cls = cmd[cmd.index("--skeleton-cls") + 1] if "--skeleton-cls" in cmd else "auto"
+                    export_fbx = "--export-fbx" in cmd
+                    seeds_list = (
+                        [int(s) for s in cmd[cmd.index("--seeds") + 1].split(",") if s.strip()]
+                        if "--seeds" in cmd
+                        else [int(cmd[cmd.index("--seed") + 1]) if "--seed" in cmd else 42]
+                    )
+                    glb_rel = f"{out_dir_abs}/{pref}_rigged.glb"
+                    fbx_rel = f"{out_dir_abs}/{pref}_skeleton.fbx" if export_fbx else None
+                    man_rel = f"{out_dir_abs}/{pref}_rig_manifest.json"
+                    self.fs.files[rt.url][glb_rel] = b"glTF-rigged-binary"
+                    if fbx_rel:
+                        self.fs.files[rt.url][fbx_rel] = b"Kaydara FBX Binary"
+                    cands = None
+                    if len(seeds_list) > 1:
+                        cands = []
+                        for cidx, cseed in enumerate(seeds_list):
+                            c_glb = f"{out_dir_abs}/{pref}_s{cseed}_rigged.glb"
+                            c_fbx = f"{out_dir_abs}/{pref}_s{cseed}_skeleton.fbx" if export_fbx else None
+                            self.fs.files[rt.url][c_glb] = f"glTF-seed-{cseed}".encode("utf-8")
+                            if c_fbx:
+                                self.fs.files[rt.url][c_fbx] = f"FBX-seed-{cseed}".encode("utf-8")
+                            cands.append(
+                                {
+                                    "index": cidx,
+                                    "seed": cseed,
+                                    "output_glb": f"/{c_glb}",
+                                    "output_glb_remote": c_glb,
+                                    "output_fbx": f"/{c_fbx}" if c_fbx else None,
+                                    "output_fbx_remote": c_fbx,
+                                    "joint_count": 52,
+                                }
+                            )
+                    man_payload: dict[str, Any] = {
+                        "ok": True,
+                        "engine": "skintokens",
+                        "mode": mode,
+                        "skeleton_cls": skel_cls,
+                        "attention_backend": "sdpa_shim",
+                        "output_glb": f"/{glb_rel}",
+                        "output_glb_remote": glb_rel,
+                        "output_fbx": f"/{fbx_rel}" if fbx_rel else None,
+                        "output_fbx_remote": fbx_rel,
+                        "joint_count": 52,
+                        "bone_names": ["J_Bip_C_Hips", "J_Bip_C_Spine"],
+                        "has_textures": True,
+                        "warnings": [],
+                    }
+                    if cands is not None:
+                        man_payload["candidates"] = cands
+                    self.fs.files[rt.url][man_rel] = json.dumps(man_payload).encode("utf-8")
                 elif "sfx_job_runner.py" in " ".join(cmd) and "batch" in cmd:
                     man_in_abs = cmd[cmd.index("--manifest") + 1].lstrip("/")
                     out_dir_abs = cmd[cmd.index("--out-dir") + 1].lstrip("/")
@@ -911,6 +985,7 @@ def test_mcp_stdio_handshake_and_tools_list():
             "colab_exec",
             "colab_submit_script",
             "colab_submit_comfy3d",
+            "colab_submit_rig",
             "colab_submit_sfx",
             "colab_job_status",
             "colab_job_wait",
@@ -925,6 +1000,8 @@ def test_mcp_stdio_handshake_and_tools_list():
         assert "normal" in c3d_props and "timeout" in c3d_props
         sfx_props = tools["colab_submit_sfx"]["inputSchema"]["properties"]
         assert "accelerator" in sfx_props
+        rig_props = tools["colab_submit_rig"]["inputSchema"]["properties"]
+        assert {"input_path", "out_dir", "prefix", "mode", "skeleton_cls", "preserve_textures", "voxel_postprocess", "max_influences", "seeds", "export_fbx"}.issubset(rig_props.keys())
     finally:
         proc.terminate()
         try:
@@ -1504,3 +1581,206 @@ def test_comfy3d_pin_verified_and_ui_tunnel_bootstrap_flags(patched_env, tmp_pat
         assert "--ui-tunnel" not in boot_cmds2[0]
     finally:
         mgr.shutdown()
+
+
+# ======================================================================
+# 7. Cloud Auto-Rigging (`colab-rig`): L4 Co-Hosting, Chunked Upload, Bootstrap, MCP
+# ======================================================================
+
+def test_single_gpu_cohosts_rig_on_warm_comfy3d_l4_with_vram_flush_and_isolated_venv(patched_env, tmp_path):
+    cfg, backend, _fs = patched_env
+    cfg.max_concurrent_gpus = 1
+    backend.job_delay_s = 0.06
+
+    img = tmp_path / "hero.png"
+    img.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+    mesh = tmp_path / "hero.glb"
+    mesh.write_bytes(b"glTF-input-mesh")
+
+    mgr = HubManager(cfg, backend, auto_reconcile=False)
+    try:
+        # 1) Warm up comfy3d L4
+        j_3d = mgr.submit_comfy3d({"prefix": "hero", "out_dir": str(tmp_path / "out3d"), "image": str(img), "tier": "draft"})
+        r_3d = mgr.wait_job(j_3d["job_id"], timeout_s=10.0)
+        assert r_3d["state"] == "succeeded", r_3d
+
+        # 2) Submit rig job -> co-hosts directly on the SAME warm L4 (ZERO teardown!)
+        j_rig = mgr.submit_rig(
+            {
+                "input_path": str(mesh),
+                "out_dir": str(tmp_path / "rig_out"),
+                "prefix": "hero",
+                "mode": "full",
+                "skeleton_cls": "vroid",
+            }
+        )
+        r_rig = mgr.wait_job(j_rig["job_id"], timeout_s=10.0)
+        assert r_rig["state"] == "succeeded", r_rig
+        assert r_rig["runtime_endpoint"] == r_3d["runtime_endpoint"]
+        assert backend.peak_concurrent_gpus == 1
+        assert len(backend.unassign_calls) == 0
+
+        # Verify ComfyUI VRAM flush (/free) & isolated Python 3.11 venv snippet ran before rig
+        ws_codes = [c["code"] for c in backend.ws_calls]
+        assert any("/free" in c and "unload_models" in c for c in ws_codes)
+        assert any("/content/colab-rig/.venv" in c and "3.11" in c for c in ws_codes)
+
+        # Verify outputs downloaded cleanly
+        assert Path(r_rig["result"]["rigged_glb"]).is_file()
+        assert Path(r_rig["result"]["manifest"]).is_file()
+        assert r_rig["result"]["joint_count"] == 52
+        assert r_rig["result"]["attention_backend"] == "sdpa_shim"
+        # Doctor reported ready=True -> bootstrap_rig must NOT have run
+        assert not any("bootstrap_rig.py" in " ".join(c) for c in backend.launched_cmds)
+    finally:
+        mgr.shutdown()
+
+
+def test_rig_cold_bootstrap_chunked_upload_multiseed_and_bidirectional_l4_cohost(patched_env, tmp_path, monkeypatch):
+    cfg, backend, _fs = patched_env
+    cfg.max_concurrent_gpus = 1
+    backend.job_delay_s = 0.05
+    # Cold rig runtime: doctor reports ready=False so bootstrap_rig.py must run detached
+    backend.rig_doctor_stdout = json.dumps({"ok": False, "ready": False, "deps_ready": False, "weights_ready": False})
+
+    # Trigger chunked upload path (>threshold) without allocating 30 MB
+    orig_upload = transport.upload_file
+    monkeypatch.setattr(
+        transport,
+        "upload_file",
+        lambda u, t, lp, rp, **kw: orig_upload(u, t, lp, rp, chunk_threshold=100, chunk_size=40),
+    )
+
+    big_mesh = tmp_path / "character_hi.glb"
+    big_mesh.write_bytes(b"G" * 180)
+    img = tmp_path / "c.png"
+    img.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+
+    mgr = HubManager(cfg, backend, auto_reconcile=False)
+    try:
+        j_rig = mgr.submit_rig(
+            {
+                "input_path": str(big_mesh),
+                "out_dir": str(tmp_path / "rig_out"),
+                "prefix": "knight",
+                "mode": "skin_only",
+                "skeleton_cls": "auto",
+                "preserve_textures": False,
+                "voxel_postprocess": False,
+                "max_influences": 4,
+                "seeds": [42, 101],
+                "export_fbx": True,
+            }
+        )
+        r_rig = mgr.wait_job(j_rig["job_id"], timeout_s=10.0)
+        assert r_rig["state"] == "succeeded", r_rig
+
+        # Verify bootstrap ran inside isolated rig venv
+        boot_cmds = [c for c in backend.launched_cmds if "bootstrap_rig.py" in " ".join(c)]
+        assert len(boot_cmds) == 1
+        assert boot_cmds[0][0] == rig_adapter.RIG_REMOTE_PYTHON
+
+        # Verify run spec received chunked reassemble_paths and all flags
+        run_specs = [s for s in backend.launched_specs if "rig_job_runner.py" in " ".join(s["cmd"])]
+        assert len(run_specs) == 1
+        assert len(run_specs[0]["reassemble_paths"]) == 1
+        assert run_specs[0]["reassemble_paths"][0].endswith("/character_hi.glb")
+        run_cmd = run_specs[0]["cmd"]
+        assert "--mode" in run_cmd and run_cmd[run_cmd.index("--mode") + 1] == "skin_only"
+        assert "--no-preserve-textures" in run_cmd
+        assert "--no-voxel-postprocess" in run_cmd
+        assert "--export-fbx" in run_cmd
+        assert "--seeds" in run_cmd and run_cmd[run_cmd.index("--seeds") + 1] == "42,101"
+
+        # Verify primary GLB, FBX, manifest, and both seed candidates downloaded
+        res = r_rig["result"]
+        assert Path(res["rigged_glb"]).is_file()
+        assert Path(res["skeleton_fbx"]).is_file()
+        assert Path(res["manifest"]).is_file()
+        assert len(res["candidates"]) == 2
+        for cand in res["candidates"]:
+            assert Path(cand["rigged_glb"]).is_file()
+            assert Path(cand["skeleton_fbx"]).is_file()
+
+        # Bidirectional co-host: subsequent comfy3d job reuses the SAME warm rig L4 with zero teardown
+        j_3d = mgr.submit_comfy3d({"prefix": "prop", "out_dir": str(tmp_path / "out3d"), "image": str(img), "tier": "draft"})
+        r_3d = mgr.wait_job(j_3d["job_id"], timeout_s=10.0)
+        assert r_3d["state"] == "succeeded", r_3d
+        assert r_3d["runtime_endpoint"] == r_rig["runtime_endpoint"]
+        assert backend.peak_concurrent_gpus == 1
+        assert len(backend.unassign_calls) == 0
+    finally:
+        mgr.shutdown()
+
+
+def test_rig_daemon_route_mcp_passthrough_and_runtime_adoption(patched_env, tmp_path, monkeypatch):
+    from colab_hub import mcp_server
+
+    cfg, backend, fs = patched_env
+    mesh = tmp_path / "beast.glb"
+    mesh.write_bytes(b"glTF-beast")
+
+    # 1. Runtime adoption identifies a warm L4 with colab-rig installed
+    l4 = backend.seed_runtime("gpu-l4-rig-warm", "L4", "GPU")
+    fs.files.setdefault(l4.url, {})["content/colab-rig/colab/rig_job_runner.py"] = b"# rig runner"
+
+    mgr = HubManager(cfg, backend, auto_reconcile=True)
+    server = HubHTTPServer(("127.0.0.1", 0), mgr, auth_token="rig-test-token")
+    t = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+    t.start()
+    try:
+        st = mgr.get_status(include_ccu=False)
+        assert st["pools"]["rig"]["adopted"] is True
+        assert st["pools"]["rig"]["runtime"]["endpoint"] == "gpu-l4-rig-warm"
+
+        # 2. HTTP daemon POST /jobs/rig via HubClient round-trip
+        cfg.port = server.server_port
+        hc = HubClient(cfg, auto_start=False, auth_token="rig-test-token")
+        sub = hc.submit_rig(
+            {
+                "input_path": str(mesh),
+                "out_dir": str(tmp_path / "http_out"),
+                "prefix": "beast",
+                "mode": "full",
+                "skeleton_cls": "articulation",
+            }
+        )
+        assert sub["ok"] is True and sub["job_id"].startswith("rig_")
+        waited = hc.wait_job(sub["job_id"], timeout_s=10.0)
+        assert waited["completed"] is True and waited["state"] == "succeeded"
+        assert Path(waited["result"]["rigged_glb"]).is_file()
+
+        # 3. MCP tool preserves explicit False booleans & passes all fields to submit_rig
+        captured: dict[str, Any] = {}
+
+        class _FakeHub:
+            def submit_rig(self, payload: dict[str, Any]) -> dict[str, Any]:
+                captured.update(payload)
+                return {"ok": True, "job_id": "rig_mcp_test"}
+
+        monkeypatch.setattr(mcp_server, "_hub", lambda: _FakeHub())
+        out = json.loads(
+            mcp_server.colab_submit_rig(
+                input_path=str(mesh),
+                out_dir=str(tmp_path / "mcp_out"),
+                prefix="beast",
+                mode="skin_only",
+                skeleton_cls="vroid",
+                preserve_textures=False,
+                voxel_postprocess=False,
+                max_influences=4,
+                seeds=[7, 9],
+                export_fbx=True,
+            )
+        )
+        assert out["ok"] is True
+        assert captured["mode"] == "skin_only"
+        assert captured["skeleton_cls"] == "vroid"
+        assert captured["preserve_textures"] is False
+        assert captured["voxel_postprocess"] is False
+        assert captured["seeds"] == [7, 9]
+        assert captured["export_fbx"] is True
+    finally:
+        server.shutdown()
+        mgr.shutdown()
+        server.server_close()

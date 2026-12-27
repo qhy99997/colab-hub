@@ -255,6 +255,26 @@ def upload_file(
     }
 
 
+def upload_file_chunked(
+    colab_url: str,
+    token: str,
+    local_path: Path,
+    remote_path: str,
+    *,
+    chunk_threshold: int = CHUNK_THRESHOLD_BYTES,
+    chunk_size: int = CHUNK_SIZE_BYTES,
+) -> dict[str, Any]:
+    """Upload a local file with automatic >25 MB chunk splitting into `.partNNN` + `.chunks.json`."""
+    return upload_file(
+        colab_url,
+        token,
+        local_path,
+        remote_path,
+        chunk_threshold=chunk_threshold,
+        chunk_size=chunk_size,
+    )
+
+
 def get_bytes(
     colab_url: str,
     token: str,

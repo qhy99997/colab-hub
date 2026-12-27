@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import comfy3d_adapter, remote_runner, sfx_adapter, transport
+from . import comfy3d_adapter, remote_runner, rig_adapter, sfx_adapter, transport
 from .backend import ColabBackend, ExecResult, RemoteRuntime
 from .config import HubConfig, PoolSpec, gpu_can_host
 
@@ -47,7 +47,7 @@ def _sanitize_for_persistence(obj: Any) -> Any:
 class JobRecord:
     job_id: str
     pool: str
-    kind: str  # "script" | "comfy3d" | "sfx" | "reattached"
+    kind: str  # "script" | "comfy3d" | "sfx" | "rig" | "reattached"
     state: str = "queued"  # queued | preparing | running | downloading | succeeded | failed | cancelled
     created_at: float = field(default_factory=time.time)
     started_at: float | None = None
@@ -318,8 +318,18 @@ class HubManager:
         except Exception:
             pass
 
+        try:
+            if (
+                "rig" in self._pools
+                and rt.accelerator == self._pools["rig"].spec.accelerator
+                and transport.remote_exists(rt.url, rt.token, "content/colab-rig/colab/rig_job_runner.py", timeout=8)
+            ):
+                return "rig"
+        except Exception:
+            pass
+
         if self.config.adopt_blank_external_gpus and rt.variant == "GPU":
-            preferred = ["comfy3d", "sfx", "sfx_t4", "general_l4", "general_t4", "general_a100"]
+            preferred = ["comfy3d", "rig", "sfx", "sfx_t4", "general_l4", "general_t4", "general_a100"]
             for pname in preferred:
                 ps = self._pools.get(pname)
                 if ps is not None and ps.runtime is None and ps.spec.accelerator == rt.accelerator:
@@ -992,6 +1002,14 @@ class HubManager:
         transient_tok = params.get("hf_token")
         return self._enqueue_job(ps, "sfx", params, ephemeral={"hf_token": transient_tok} if transient_tok else None)
 
+    def submit_rig(self, params: dict[str, Any]) -> dict[str, Any]:
+        req_pool = params.get("pool") or "rig"
+        ps = self._get_or_create_pool(str(req_pool))
+        if not params.get("pool") and ps.spec.is_accelerator:
+            ps = self._select_compatible_gpu_pool(ps)
+        norm = rig_adapter.validate_rig_params(params)
+        return self._enqueue_job(ps, "rig", norm)
+
     def _enqueue_job(
         self,
         ps: PoolState,
@@ -1000,7 +1018,7 @@ class HubManager:
         *,
         ephemeral: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        prefix_map = {"comfy3d": "c3d", "sfx": "sfx", "script": "py"}
+        prefix_map = {"comfy3d": "c3d", "sfx": "sfx", "rig": "rig", "script": "py"}
         ts = time.strftime("%Y%m%d_%H%M%S")
         job_id = f"{prefix_map.get(kind, 'job')}_{ts}_{uuid.uuid4().hex[:6]}"
         safe_params = _sanitize_for_persistence(
@@ -1386,6 +1404,8 @@ class HubManager:
                     self._run_comfy3d_job(ps, job)
                 elif job.kind == "sfx":
                     self._run_sfx_job(ps, job)
+                elif job.kind == "rig":
+                    self._run_rig_job(ps, job)
                 else:
                     raise ValueError(f"Unsupported job kind: {job.kind!r}")
         finally:
@@ -1846,6 +1866,145 @@ class HubManager:
         job.progress_msg = "Completed"
         job.finished_at = time.time()
         job.result = {**dl, "remote_raw_manifest": remote_raw_manifest}
+        self._best_effort_prune_remote(ps)
+
+    def _run_rig_job(self, ps: PoolState, job: JobRecord) -> None:
+        p = job.params
+        rig_root = Path(self.config.rig_root)
+        digest = rig_adapter.compute_sync_digest(rig_root)
+
+        def _sync_rig(rt: RemoteRuntime) -> None:
+            job.progress_msg = "Syncing colab-rig scripts to runtime..."
+            self._persist_snapshot()
+            rig_adapter.sync_scripts(rt.url, rt.token, rig_root)
+
+        # 1) Sync scripts (keyed on endpoint + digest)
+        self._ensure_synced(ps, "rig", digest, _sync_rig)
+        if job.cancel_requested:
+            job.state = "cancelled"
+            job.progress_msg = "Cancelled"
+            job.finished_at = time.time()
+            return
+
+        # 2) Flush ComfyUI VRAM (preserving NVMe model cache) & ensure isolated Python 3.11 venv
+        self._flush_comfy_vram_if_present(ps)
+        job.progress_msg = "Ensuring isolated Python 3.11 rig venv & checking SkinTokens..."
+        self._persist_snapshot()
+        self._with_token_retry(
+            ps,
+            lambda rt: self.backend.execute_ws(
+                rt,
+                remote_runner.build_ensure_rig_venv_snippet(rig_adapter.RIG_REMOTE_VENV_DIR, python_version="3.11"),
+                timeout=120.0,
+                reuse_kernel=False,
+            ),
+        )
+        self._ensure_synced(ps, "rig", digest, _sync_rig)
+
+        # 3) Doctor check
+        doctor_code = (
+            "import subprocess; "
+            f"p = subprocess.run([{rig_adapter.RIG_REMOTE_PYTHON!r}, '/content/colab-rig/colab/rig_job_runner.py', 'doctor'], "
+            "capture_output=True, text=True); "
+            "print(p.stdout)"
+        )
+        doc_res = self._with_token_retry(
+            ps, lambda rt: self.backend.execute_ws(rt, doctor_code, timeout=60.0, reuse_kernel=False)
+        )
+        self._ensure_synced(ps, "rig", digest, _sync_rig)
+
+        rig_ready = False
+        if doc_res.ok and doc_res.stdout.strip():
+            try:
+                doc = transport.extract_json_object(doc_res.stdout)
+                rig_ready = bool(doc.get("ready"))
+            except Exception as exc:
+                logger.warning("Failed to parse rig doctor output: %s", exc)
+                rig_ready = False
+
+        # 4) Cold bootstrap inside isolated venv if needed
+        if not rig_ready:
+            job.progress_msg = "Bootstrapping SkinTokens (TokenRig) inside isolated Python 3.11 venv..."
+            self._persist_snapshot()
+            boot_st = self._run_detached_command(
+                ps,
+                job,
+                sub_tag="bootstrap",
+                cmd=[rig_adapter.RIG_REMOTE_PYTHON, "/content/colab-rig/colab/bootstrap_rig.py"],
+            )
+            if boot_st.get("state") != "succeeded":
+                out_tail, err_tail = self._safe_get_logs(ps, job, tail_bytes=4096)
+                job.state = "cancelled" if boot_st.get("state") == "cancelled" else "failed"
+                job.error = f"bootstrap_rig failed: {boot_st.get('error')}"
+                job.progress_msg = "Cancelled" if job.state == "cancelled" else "Bootstrap failed"
+                job.result = {"stdout_tail": out_tail, "stderr_tail": err_tail}
+                job.finished_at = time.time()
+                return
+
+        if job.cancel_requested:
+            job.state = "cancelled"
+            job.progress_msg = "Cancelled"
+            job.finished_at = time.time()
+            return
+
+        # 5) Upload isolated mesh (>25 MB auto-chunked) & build runner argv
+        job.progress_msg = "Uploading mesh for cloud auto-rigging..."
+        self._persist_snapshot()
+        cmd, remote_manifest, reassemble_paths = self._with_token_retry(
+            ps,
+            lambda rt: rig_adapter.prepare_and_upload_rig_job(rt.url, rt.token, job.job_id, p),
+        )
+        self._ensure_synced(ps, "rig", digest, _sync_rig)
+
+        # 6) Execute detached SkinTokens rigging job
+        job.state = "running"
+        job.progress_msg = f"Running cloud auto-rigging (mode={p.get('mode', 'full')}) on L4..."
+        self._persist_snapshot()
+        run_st = self._run_detached_command(
+            ps,
+            job,
+            sub_tag="run",
+            cmd=cmd,
+            reassemble_paths=reassemble_paths,
+            result_file=f"/{remote_manifest}",
+        )
+
+        stdout_tail, stderr_tail = self._safe_get_logs(ps, job, tail_bytes=8192)
+
+        if run_st.get("state") == "cancelled":
+            job.state = "cancelled"
+            job.progress_msg = "Cancelled"
+            job.finished_at = time.time()
+            job.result = {"stdout_tail": stdout_tail, "stderr_tail": stderr_tail}
+            return
+
+        if run_st.get("state") != "succeeded":
+            job.state = "failed"
+            job.error = run_st.get("error") or f"rig_job_runner failed (exit={run_st.get('exit_code')})"
+            job.progress_msg = "Rigging job failed"
+            job.finished_at = time.time()
+            job.result = {"stdout_tail": stdout_tail, "stderr_tail": stderr_tail}
+            return
+
+        # 7) Range-chunked download of rigged GLB, optional FBX, and manifest
+        job.state = "downloading"
+        job.progress_msg = "Downloading rigged GLB and manifest..."
+        self._persist_snapshot()
+        dl = self._with_token_retry(
+            ps,
+            lambda r: rig_adapter.download_rig_outputs(
+                r.url,
+                r.token,
+                remote_manifest,
+                Path(str(p["out_dir"])),
+            ),
+            allow_assign=False,
+            expected_endpoint=job.runtime_endpoint,
+        )
+        job.state = "succeeded"
+        job.progress_msg = "Completed"
+        job.finished_at = time.time()
+        job.result = {**dl, "remote_manifest": remote_manifest}
         self._best_effort_prune_remote(ps)
 
     # ------------------------------------------------------------------

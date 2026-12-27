@@ -14,6 +14,7 @@ CONFIG_PATH = HUB_ROOT / "config.json"
 
 DEFAULT_COMFY3D_ROOT = HUB_ROOT / "toolkits" / "colab-comfy3d"
 DEFAULT_SFX_ROOT = HUB_ROOT / "toolkits" / "colab-sfx"
+DEFAULT_RIG_ROOT = HUB_ROOT / "toolkits" / "colab-rig"
 
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 TPU_ACCELERATORS = frozenset({"V5E1", "V6E1"})
@@ -108,6 +109,15 @@ def default_pools() -> dict[str, PoolSpec]:
             idle_ttl_sec=900,  # 15 min
             description="L4 GPU pool for colab-sfx (stable-audio-open-small / 1.0); bidirectionally co-hosts with comfy3d on a single L4.",
         ),
+        "rig": PoolSpec(
+            name="rig",
+            accelerator="L4",
+            variant="GPU",
+            high_mem=False,
+            max_runtimes=1,
+            idle_ttl_sec=900,  # 15 min
+            description="L4 GPU pool for colab-rig (SkinTokens / TokenRig isolated Python 3.11 venv); co-hosts with comfy3d and sfx on a single L4.",
+        ),
         "sfx_t4": PoolSpec(
             name="sfx_t4",
             accelerator="T4",
@@ -180,6 +190,7 @@ class HubConfig:
     proxy: str | None = None
     comfy3d_root: str = str(DEFAULT_COMFY3D_ROOT)
     sfx_root: str = str(DEFAULT_SFX_ROOT)
+    rig_root: str = str(DEFAULT_RIG_ROOT)
     state_dir: str = str(STATE_DIR)
     config_path: str = str(CONFIG_PATH)
     pools: dict[str, PoolSpec] = field(default_factory=default_pools)
@@ -205,6 +216,7 @@ class HubConfig:
             "proxy": self.proxy,
             "comfy3d_root": self.comfy3d_root,
             "sfx_root": self.sfx_root,
+            "rig_root": self.rig_root,
             "pools": {k: v.to_dict() for k, v in self.pools.items()},
         }
 
@@ -233,6 +245,7 @@ class HubConfig:
                 "proxy",
                 "comfy3d_root",
                 "sfx_root",
+                "rig_root",
             ):
                 if k in raw and raw[k] is not None:
                     setattr(cfg, k, raw[k])
@@ -263,8 +276,10 @@ class HubConfig:
             cfg.comfy3d_root = os.environ["COLAB_HUB_COMFY3D_ROOT"]
         if os.environ.get("COLAB_HUB_SFX_ROOT"):
             cfg.sfx_root = os.environ["COLAB_HUB_SFX_ROOT"]
+        if os.environ.get("COLAB_HUB_RIG_ROOT"):
+            cfg.rig_root = os.environ["COLAB_HUB_RIG_ROOT"]
 
-        for attr in ("comfy3d_root", "sfx_root"):
+        for attr in ("comfy3d_root", "sfx_root", "rig_root"):
             p = Path(getattr(cfg, attr))
             if not p.is_absolute():
                 setattr(cfg, attr, str((HUB_ROOT / p).resolve()))

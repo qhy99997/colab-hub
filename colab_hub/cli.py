@@ -204,6 +204,30 @@ def main() -> None:
     p_sfx.add_argument("--wait", action="store_true")
     p_sfx.add_argument("--max-wait", type=float, default=0.0)
 
+    p_rig = sub.add_parser("submit-rig", help="Submit a cloud auto-rigging / neural skinning job (co-hosts on L4 with comfy3d & sfx)")
+    p_rig.add_argument("--input", dest="input_path", required=True, help="Local input .glb/.fbx/.obj mesh path")
+    p_rig.add_argument("--out-dir", required=True, help="Local output directory for rigged GLB and manifest")
+    p_rig.add_argument("--prefix", required=True, help="Output filename prefix")
+    p_rig.add_argument("--engine", choices=("skintokens",), default="skintokens")
+    p_rig.add_argument("--mode", choices=("full", "skin_only"), default="full")
+    p_rig.add_argument("--skeleton-cls", choices=("auto", "articulation", "vroid", "mixamo"), default="auto")
+    p_rig.add_argument("--preserve-textures", action=argparse.BooleanOptionalAction, default=True)
+    p_rig.add_argument("--voxel-postprocess", action=argparse.BooleanOptionalAction, default=True)
+    p_rig.add_argument("--max-influences", type=int, default=4)
+    p_rig.add_argument("--seed", type=int, default=42)
+    p_rig.add_argument("--seeds", help="Optional comma-separated seed list for multi-candidate sampling, e.g. '42,101'")
+    p_rig.add_argument("--num-beams", type=int, default=10)
+    p_rig.add_argument("--top-k", type=int, default=5)
+    p_rig.add_argument("--top-p", type=float, default=0.95)
+    p_rig.add_argument("--temperature", type=float, default=1.0)
+    p_rig.add_argument("--repetition-penalty", type=float, default=2.0)
+    p_rig.add_argument("--export-fbx", action="store_true")
+    p_rig.add_argument("--no-flash-attn", action="store_true")
+    p_rig.add_argument("--pool", help="Optional explicit pool override (default: rig, auto co-hosting on warm L4)")
+    p_rig.add_argument("--caller-tag")
+    p_rig.add_argument("--wait", action="store_true")
+    p_rig.add_argument("--max-wait", type=float, default=0.0)
+
     p_job = sub.add_parser("job", help="Inspect a job's status and live log tail")
     p_job.add_argument("job_id")
     p_job.add_argument("--tail-bytes", type=int, default=8192)
@@ -312,6 +336,19 @@ def main() -> None:
                 if k not in ("cmd", "config", "port", "proxy", "wait", "max_wait") and v is not None and v is not False
             }
             res = hub.submit_sfx(payload)
+            if args.wait and res.get("job_id"):
+                res = _wait_loop(hub, res["job_id"], args.max_wait)
+                waited = True
+        elif args.cmd == "submit-rig":
+            payload = {
+                k: v
+                for k, v in vars(args).items()
+                if k not in ("cmd", "config", "port", "proxy", "wait", "max_wait") and v is not None
+            }
+            if args.seeds:
+                from . import rig_adapter
+                payload["seeds"] = rig_adapter.parse_seeds_param(args.seeds)
+            res = hub.submit_rig(payload)
             if args.wait and res.get("job_id"):
                 res = _wait_loop(hub, res["job_id"], args.max_wait)
                 waited = True

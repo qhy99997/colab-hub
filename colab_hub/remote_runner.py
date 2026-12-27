@@ -348,6 +348,36 @@ def build_ensure_sfx_venv_snippet(venv_dir: str = "/content/colab-sfx/.venv") ->
     )
 
 
+def build_ensure_rig_venv_snippet(
+    venv_dir: str = "/content/colab-rig/.venv",
+    python_version: str = "3.11",
+) -> str:
+    """Ensure an isolated Python 3.11 venv exists for colab-rig via `uv` (fully isolated from system/ComfyUI Python)."""
+    return (
+        "import os, shutil, subprocess, sys\n"
+        "from pathlib import Path\n"
+        f"venv = Path({venv_dir!r})\n"
+        f"py_ver = {python_version!r}\n"
+        "py = venv / 'bin' / 'python'\n"
+        "if not py.is_file():\n"
+        "    venv.parent.mkdir(parents=True, exist_ok=True)\n"
+        "    uv = shutil.which('uv')\n"
+        "    if not uv:\n"
+        "        for cand in (Path.home() / '.local' / 'bin' / 'uv', Path('/usr/local/bin/uv')):\n"
+        "            if cand.is_file():\n"
+        "                uv = str(cand)\n"
+        "                break\n"
+        "    if not uv:\n"
+        "        subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', 'uv'], check=True)\n"
+        "        uv = shutil.which('uv') or str(Path(sys.executable).parent / 'uv')\n"
+        "    r = subprocess.run([uv, 'venv', '--python', py_ver, '--seed', str(venv)], capture_output=True, text=True)\n"
+        "    if r.returncode != 0 or not py.is_file():\n"
+        "        py_bin = shutil.which(f'python{py_ver}') or sys.executable\n"
+        "        subprocess.run([py_bin, '-m', 'venv', str(venv)], check=True)\n"
+        "print(f'RIG_VENV_PY={py}')\n"
+    )
+
+
 def build_pid_alive_snippet(pid: int) -> str:
     return (
         "import os\n"

@@ -249,6 +249,10 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(200, self.server.manager.submit_sfx(body))
                 return
 
+            if path == "/jobs/rig":
+                self._send_json(200, self.server.manager.submit_rig(body))
+                return
+
             if path == "/files/upload":
                 res = self.server.manager.upload_file(
                     _require_str(body, "local_path"),

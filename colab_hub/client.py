@@ -237,6 +237,9 @@ class HubClient:
                 body["hf_token"] = caller_hf.strip()
         return self.request("POST", "/jobs/sfx", body, timeout=30.0)
 
+    def submit_rig(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.request("POST", "/jobs/rig", payload, timeout=30.0)
+
     def job_status(self, job_id: str, tail_bytes: int = 8192) -> dict[str, Any]:
         qid = urllib.parse.quote(job_id, safe="")
         return self.request("GET", f"/jobs/{qid}?tail_bytes={int(tail_bytes)}", timeout=30.0)

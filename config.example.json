@@ -12,6 +12,7 @@
   "proxy": null,
   "comfy3d_root": "toolkits/colab-comfy3d",
   "sfx_root": "toolkits/colab-sfx",
+  "rig_root": "toolkits/colab-rig",
   "pools": {
     "comfy3d": {
       "name": "comfy3d",
@@ -30,6 +31,15 @@
       "max_runtimes": 1,
       "idle_ttl_sec": 900,
       "description": "L4 GPU pool for colab-sfx (stable-audio-open-small / 1.0); bidirectionally co-hosts with comfy3d on a single L4."
+    },
+    "rig": {
+      "name": "rig",
+      "accelerator": "L4",
+      "variant": "GPU",
+      "high_mem": false,
+      "max_runtimes": 1,
+      "idle_ttl_sec": 900,
+      "description": "L4 GPU pool for colab-rig (SkinTokens / TokenRig isolated Python 3.11 venv); co-hosts with comfy3d and sfx on a single L4."
     },
     "sfx_t4": {
       "name": "sfx_t4",

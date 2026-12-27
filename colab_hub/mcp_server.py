@@ -18,10 +18,10 @@ from .client import HubClient, HubClientError
 
 INSTRUCTIONS = (
     "Unified Google Colab resource manager and scheduler (`colab-hub`). "
-    "All sessions share one singleton local daemon with managed pools (`comfy3d` L4, `sfx` L4, `general` CPU/GPU), "
+    "All sessions share one singleton local daemon with managed pools (`comfy3d` L4, `rig` L4, `sfx` L4, `general` CPU/GPU), "
     "FIFO queues, automatic proxy-token refresh, and idle auto-release. "
-    "Use `colab_exec` for short Python (<90s). For ANY long task (3D generation, SFX batches, model downloads, training >90s), "
-    "use `colab_submit_comfy3d`, `colab_submit_sfx`, or `colab_submit_script` followed by `colab_job_wait` (looping on `completed=false`) "
+    "Use `colab_exec` for short Python (<90s). For ANY long task (3D generation, cloud auto-rigging, SFX batches, model downloads, training >90s), "
+    "use `colab_submit_comfy3d`, `colab_submit_rig`, `colab_submit_sfx`, or `colab_submit_script` followed by `colab_job_wait` (looping on `completed=false`) "
     "so jobs run detached on Colab with unlimited duration and never hit the 3-minute MCP timeout. "
     "Do NOT call `colab_release_pool` unless the user explicitly asks to shut down a runtime immediately; idle TTL reclaims pools safely."
 )
@@ -53,7 +53,7 @@ def _safe_call(fn) -> str:
 
 @mcp.tool(
     name="colab_status",
-    description="Inspect Colab CCU balance, all managed runtime pools (comfy3d/sfx/general), active & queued jobs, and external runtimes.",
+    description="Inspect Colab CCU balance, all managed runtime pools (comfy3d/rig/sfx/general), active & queued jobs, and external runtimes.",
 )
 def colab_status(include_ccu: bool = True) -> str:
     return _safe_call(lambda: _hub().status(include_ccu=include_ccu))
@@ -313,6 +313,66 @@ def colab_submit_sfx(
     }
     clean = {k: v for k, v in payload.items() if v is not None}
     return _safe_call(lambda: _hub().submit_sfx(clean))
+
+
+@mcp.tool(
+    name="colab_submit_rig",
+    description=(
+        "Submit a cloud auto-rigging or neural skinning job (`SkinTokens / TokenRig`) to the `rig` L4 pool, "
+        "which automatically co-hosts on the same warm L4 runtime as `comfy3d` and `sfx` (flushing ComfyUI VRAM via `/free` "
+        "without dropping disk weights and running inside an isolated Python 3.11 venv `/content/colab-rig/.venv`). "
+        "Supports `mode='full'` (end-to-end skeleton + skinning with bone-name backfill) and `mode='skin_only'` "
+        "(exact input skeleton preservation with AI neural skinning). Automatically chunks uploads >25 MB and downloads "
+        "`<prefix>_rigged.glb` + `<prefix>_rig_manifest.json` via 8 MB HTTP Range chunks. Returns `job_id` immediately; "
+        "follow up with `colab_job_wait`."
+    ),
+)
+def colab_submit_rig(
+    input_path: str,
+    out_dir: str,
+    prefix: str,
+    engine: str = "skintokens",
+    mode: str = "full",
+    skeleton_cls: str = "auto",
+    preserve_textures: bool = True,
+    voxel_postprocess: bool = True,
+    max_influences: int = 4,
+    seed: int = 42,
+    seeds: list[int] | None = None,
+    num_beams: int = 10,
+    top_k: int = 5,
+    top_p: float = 0.95,
+    temperature: float = 1.0,
+    repetition_penalty: float = 2.0,
+    export_fbx: bool = False,
+    no_flash_attn: bool = False,
+    pool: str | None = None,
+    caller_tag: str | None = None,
+) -> str:
+    payload: dict[str, Any] = {
+        "input_path": input_path,
+        "out_dir": out_dir,
+        "prefix": prefix,
+        "engine": engine,
+        "mode": mode,
+        "skeleton_cls": skeleton_cls,
+        "preserve_textures": bool(preserve_textures),
+        "voxel_postprocess": bool(voxel_postprocess),
+        "max_influences": int(max_influences),
+        "seed": int(seed),
+        "seeds": seeds,
+        "num_beams": int(num_beams),
+        "top_k": int(top_k),
+        "top_p": float(top_p),
+        "temperature": float(temperature),
+        "repetition_penalty": float(repetition_penalty),
+        "export_fbx": bool(export_fbx),
+        "no_flash_attn": bool(no_flash_attn),
+        "pool": pool,
+        "caller_tag": caller_tag,
+    }
+    clean = {k: v for k, v in payload.items() if v is not None}
+    return _safe_call(lambda: _hub().submit_rig(clean))
 
 
 @mcp.tool(
