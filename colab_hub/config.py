@@ -97,7 +97,7 @@ def default_pools() -> dict[str, PoolSpec]:
             variant="GPU",
             high_mem=False,
             max_runtimes=1,
-            idle_ttl_sec=1200,  # 20 min
+            idle_ttl_sec=3600,  # 60 min
             description="Dedicated L4 GPU pool for ComfyUI 3D workflows (TRELLIS.2 / Direct3D-v3 / UltraTex / Pixal3D).",
         ),
         "sfx": PoolSpec(
@@ -106,7 +106,7 @@ def default_pools() -> dict[str, PoolSpec]:
             variant="GPU",
             high_mem=False,
             max_runtimes=1,
-            idle_ttl_sec=900,  # 15 min
+            idle_ttl_sec=3600,  # 60 min
             description="L4 GPU pool for colab-sfx (stable-audio-open-small / 1.0); bidirectionally co-hosts with comfy3d on a single L4.",
         ),
         "rig": PoolSpec(
@@ -115,7 +115,7 @@ def default_pools() -> dict[str, PoolSpec]:
             variant="GPU",
             high_mem=False,
             max_runtimes=1,
-            idle_ttl_sec=900,  # 15 min
+            idle_ttl_sec=3600,  # 60 min
             description="L4 GPU pool for colab-rig (SkinTokens / TokenRig isolated Python 3.11 venv); co-hosts with comfy3d and sfx on a single L4.",
         ),
         "sfx_t4": PoolSpec(
@@ -160,7 +160,7 @@ def default_pools() -> dict[str, PoolSpec]:
             variant="GPU",
             high_mem=False,
             max_runtimes=1,
-            idle_ttl_sec=900,
+            idle_ttl_sec=3600,  # 60 min
             description="On-demand L4 GPU pool for general Python workloads (isolated from comfy3d).",
         ),
         "general_a100": PoolSpec(

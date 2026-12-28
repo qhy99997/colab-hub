@@ -9,7 +9,7 @@ Cloud AI auto-rigging and neural skinning powered by **SkinTokens (`TokenRig`)**
 
 ## Runtime Isolation & Shared L4 Co-Hosting
 
-- **Three-way single-L4 co-hosting**: The `rig` pool targets an L4 GPU (`idle_ttl_sec=900`) and automatically shares the warm L4 runtime with `comfy3d` and `sfx` when `max_concurrent_gpus == 1`.
+- **Three-way single-L4 co-hosting**: The `rig` pool targets an L4 GPU (`idle_ttl_sec=3600`) and automatically shares the warm L4 runtime with `comfy3d` and `sfx` when `max_concurrent_gpus == 1`.
 - **VRAM handoff without dropping caches**: Before executing rigging on a shared L4, `colab-hub` calls ComfyUI `POST /free` to flush VRAM while keeping downloaded 3D weights intact on NVMe disk.
 - **Isolated Python 3.11 venv**: Runs strictly inside `/content/colab-rig/.venv` (created via `uv venv --python 3.11`) with pinned compatible versions (`transformers>=4.57.0,<5.0.0`, `diffusers>=0.35.0,<0.37.0`) so `bpy>=4.2` and TokenRig dependencies never conflict with ComfyUI or `colab-sfx`.
 - **Zero source compilation & verified L4 footprint**: Never installs `spconv`, `torch_scatter`, `torch_cluster`, or `pyrender`. Attempts prebuilt `flash-attn` wheels (`--only-binary=flash-attn`) and falls back automatically to the built-in PyTorch SDPA shim (`sdpa_shim.py`, also preloaded inside `bpy_server`). Verified single-mesh L4 inference takes **58–73 s** at **2.4–2.6 GB** peak VRAM.

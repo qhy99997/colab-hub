@@ -68,7 +68,7 @@ All 3D cloud GPU jobs run through the singleton local `colab-hub` resource sched
 - Isolates uploaded inputs & remote outputs per `job_id`, runs local turnaround preflight inspection on `--split-2x2`, auto-chunks uploads `> 25 MB`, and downloads all outputs via resilient **8 MB HTTP `Range` chunking** with per-chunk retry.
 - Runs jobs detached on Colab with HTTP polling and automatic 1-hour proxy-token refresh (**zero 3-minute MCP timeout**).
 - Auto-downloads `<job_id>_<prefix>_manifest.json`, `primary_glb`, optional `highpoly_glb`, `maps/*.png`, and `_qa_sheet.png` (or `batch_manifest.json` + `compare_sheet.png` + all succeeded candidates in batch mode) into `out_dir`.
-- Auto-reclaims the idle L4 after TTL (`20 min` default; configurable in `<COLAB_HUB_ROOT>/config.json`). **Never call `colab_release_pool("comfy3d")` unless the user explicitly asks to shut down the L4 immediately.**
+- Auto-reclaims the idle L4 after TTL (`60 min` default; configurable in `<COLAB_HUB_ROOT>/config.json`). **Never call `colab_release_pool("comfy3d")` unless the user explicitly asks to shut down the L4 immediately.**
 
 ### Step 1: Optional Status Check (`colab-hub` MCP)
 Call `colab_status()` to inspect CCU balance, whether the `comfy3d` L4 pool is already warm, and current queue length.

@@ -20,7 +20,7 @@
       "variant": "GPU",
       "high_mem": false,
       "max_runtimes": 1,
-      "idle_ttl_sec": 1200,
+      "idle_ttl_sec": 3600,
       "description": "Dedicated L4 GPU pool for ComfyUI 3D workflows (TRELLIS.2 / Direct3D-v3 / UltraTex / Pixal3D)."
     },
     "sfx": {
@@ -29,7 +29,7 @@
       "variant": "GPU",
       "high_mem": false,
       "max_runtimes": 1,
-      "idle_ttl_sec": 900,
+      "idle_ttl_sec": 3600,
       "description": "L4 GPU pool for colab-sfx (stable-audio-open-small / 1.0); bidirectionally co-hosts with comfy3d on a single L4."
     },
     "rig": {
@@ -38,7 +38,7 @@
       "variant": "GPU",
       "high_mem": false,
       "max_runtimes": 1,
-      "idle_ttl_sec": 900,
+      "idle_ttl_sec": 3600,
       "description": "L4 GPU pool for colab-rig (SkinTokens / TokenRig isolated Python 3.11 venv); co-hosts with comfy3d and sfx on a single L4."
     },
     "sfx_t4": {
@@ -83,7 +83,7 @@
       "variant": "GPU",
       "high_mem": false,
       "max_runtimes": 1,
-      "idle_ttl_sec": 900,
+      "idle_ttl_sec": 3600,
       "description": "On-demand L4 GPU pool for general Python workloads (isolated from comfy3d)."
     },
     "general_a100": {

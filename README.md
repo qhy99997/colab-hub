@@ -7,9 +7,9 @@
 - **单实例回环守护进程（`127.0.0.1:18790`）**：多个会话的 `colab-hub-mcp` 与 `colab-hub` CLI 统一汇聚到本地单实例 Bearer 鉴权守护进程，提供跨会话 FIFO 排队、单 GPU 热机共宿主调度（`max_concurrent_gpus: 1`）、代理 Token 过期前自动续期与闲置 TTL 自动回收。
 - **无 3 分钟超时限制的托管执行**：长任务通过 Colab 侧独立监督进程（`run_wrapper.py`）脱离会话运行，本地通过轻量代理 HTTP 轮询进度并自动拉取产物。
 - **隔离算力池设计**：
-  - `comfy3d`（`L4`，默认闲置 TTL `1200s`）：ComfyUI Core Native 3D 队列（`TRELLIS.2` / `Direct3D-v3 1.1` / `UltraTex 2K PBR` / `Pixal3D MultiView`），自动同步脚本、依赖检查/冷启动引导、按 `job_id` 隔离上传与 `> 25 MB` 分片传输，完成后自动下载 GLB、6 视图 QA 图、PBR 贴图与清单。
-  - `rig`（`L4`，默认闲置 TTL `900s`）：`SkinTokens / TokenRig` 云端 AI 自动绑骨与神经蒙皮队列，通过 ComfyUI `/free` 释放显存并在隔离的 Python 3.11 虚拟环境（`/content/colab-rig/.venv`）中与 `comfy3d`、`sfx` 三向共享同一台 L4 热机；支持端到端绑骨（`full`）与精确骨架保留蒙皮（`skin_only`），缺失预编译 `flash-attn` 时自动回退 PyTorch SDPA 零编译运行。
-  - `sfx`（默认 `L4`，可选 `sfx_t4` / `sfx_cpu`，默认闲置 TTL `900s`）：`stable-audio-open-small` / `1.0` 批量短音效队列，通过 ComfyUI `/free` 释放显存并在隔离的 `/content/colab-sfx/.venv` 中与 `comfy3d`、`rig` 共享同一台 L4 热机；本地纯 Python（`numpy` + `scipy` + `soundfile`，免 FFmpeg）自动去静音并输出 Godot 4 规格 16-bit PCM WAV。
+  - `comfy3d`（`L4`，默认闲置 TTL `3600s`）：ComfyUI Core Native 3D 队列（`TRELLIS.2` / `Direct3D-v3 1.1` / `UltraTex 2K PBR` / `Pixal3D MultiView`），自动同步脚本、依赖检查/冷启动引导、按 `job_id` 隔离上传与 `> 25 MB` 分片传输，完成后自动下载 GLB、6 视图 QA 图、PBR 贴图与清单。
+  - `rig`（`L4`，默认闲置 TTL `3600s`）：`SkinTokens / TokenRig` 云端 AI 自动绑骨与神经蒙皮队列，通过 ComfyUI `/free` 释放显存并在隔离的 Python 3.11 虚拟环境（`/content/colab-rig/.venv`）中与 `comfy3d`、`sfx` 三向共享同一台 L4 热机；支持端到端绑骨（`full`）与精确骨架保留蒙皮（`skin_only`），缺失预编译 `flash-attn` 时自动回退 PyTorch SDPA 零编译运行。
+  - `sfx`（默认 `L4`，默认闲置 TTL `3600s`；可选 `sfx_t4` / `sfx_cpu`，默认 `900s`）：`stable-audio-open-small` / `1.0` 批量短音效队列，通过 ComfyUI `/free` 释放显存并在隔离的 `/content/colab-sfx/.venv` 中与 `comfy3d`、`rig` 共享同一台 L4 热机；本地纯 Python（`numpy` + `scipy` + `soundfile`，免 FFmpeg）自动去静音并输出 Godot 4 规格 16-bit PCM WAV。
   - `general`（默认 `CPU`，按需 `general_t4` / `general_l4` / `general_a100`）：持久化内核同步 `exec` 与不限时异步 `submit-script`。
 - **外部热机接管**：启动或对账时自动识别并接管已有兼容运行时（开启 `adopt_blank_external_gpus` 时支持自动复用预先打开的空白 L4/T4 运行时）。
 
